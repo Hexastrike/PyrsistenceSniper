@@ -1,295 +1,313 @@
-"""Tests for Finding, FilterRule matching, and time-evidence descriptors."""
+"""Tests for the domain models: source records, failures, rules and definitions."""
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from pyrsistencesniper.core.models import (
-    EventLogTime,
+    CheckDefinition,
+    CheckFailure,
     FileWriteTime,
     FilterRule,
     Finding,
     MatchResult,
+    ScanReport,
+    Severity,
+    SourceRecord,
+    SourceStatus,
 )
 
 
-def test_finding_defaults() -> None:
-    """Tri-state fields default to None (unresolved), never False."""
-    finding = Finding()
-    assert finding.is_lolbin is None
-    assert finding.exists is None
-    assert finding.is_builtin is None
+def _rule(
+    value_matches: str = "", path_matches: str = "", **text_conditions: str
+) -> FilterRule:
+    """Build a rule from pattern sources, compiled the way a loaded profile holds."""
+    return FilterRule(
+        value_matches=re.compile(value_matches) if value_matches else None,
+        path_matches=re.compile(path_matches) if path_matches else None,
+        **text_conditions,
+    )
 
 
-def test_finding_is_frozen() -> None:
-    """A produced finding cannot be edited later by resolution or output code."""
-    finding = Finding(path="HKLM\\Software\\Run")
+@pytest.mark.parametrize(
+    "record",
+    [Finding(path="HKLM\\Software\\Run"), FileWriteTime(path="Windows\\evil.exe")],
+    ids=["finding", "time evidence"],
+)
+def test_records_cannot_be_edited_after_creation(
+    record: Finding | FileWriteTime,
+) -> None:
+    """A later stage replaces a record; it can never rewrite one in place."""
     with pytest.raises(AttributeError):
-        finding.path = "something"  # type: ignore[misc]
+        record.path = "something else"  # type: ignore[misc]
 
 
-def test_change_columns_follow_severity() -> None:
-    """Reports place change time beside severity, so column order is a contract."""
-    keys = list(Finding.FIELDS)
-    assert keys[keys.index("severity") + 1 : keys.index("severity") + 3] == [
-        "last_change",
-        "change_source",
-    ]
-    assert Finding.FIELDS["last_change"] == "Last Change"
-    assert Finding.FIELDS["change_source"] == "Change Source"
+@pytest.mark.parametrize(
+    ("status", "essential", "expected"),
+    [
+        (SourceStatus.OPENED, True, False),
+        (SourceStatus.REPAIRED, True, False),
+        (SourceStatus.NOT_READ, True, False),
+        (SourceStatus.OPEN_FAILED, False, True),
+        (SourceStatus.OPEN_FAILED, True, True),
+        (SourceStatus.NOT_COLLECTED, False, False),
+        (SourceStatus.NOT_COLLECTED, True, True),
+    ],
+)
+def test_source_loses_coverage_when_it_failed_or_was_essential_and_absent(
+    status: SourceStatus, essential: bool, expected: bool
+) -> None:
+    """An absent source costs coverage only when the platform marked it essential."""
+    record = SourceRecord(name="SYSTEM", status=status, essential=essential)
+
+    assert record.loses_coverage is expected
 
 
-def test_finding_change_defaults_are_empty() -> None:
-    """Unenriched findings carry blanks and empty tuples, never None."""
-    finding = Finding()
-    assert finding.last_change == ""
-    assert finding.change_source == ""
-    assert finding.time_evidence == ()
-    assert finding.change_candidates == ()
+@pytest.mark.parametrize(
+    ("owner", "expected"),
+    [("", "NTUSER.DAT"), ("alice", "NTUSER.DAT [alice]")],
+)
+def test_source_label_names_the_owner_of_a_user_source(
+    owner: str, expected: str
+) -> None:
+    """Two users' sources of one name carry different labels."""
+    record = SourceRecord(name="NTUSER.DAT", status=SourceStatus.OPENED, owner=owner)
+
+    assert record.label == expected
 
 
-def test_time_evidence_descriptors_are_frozen() -> None:
-    """Evidence timestamps stay as captured; no later stage can rewrite them."""
-    with pytest.raises(AttributeError):
-        FileWriteTime(path="a").path = "x"  # type: ignore[misc]
-    with pytest.raises(AttributeError):
-        EventLogTime(channel="System").channel = "x"  # type: ignore[misc]
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [("", "OPEN_FAILED"), ("OSError: bad hive", "OPEN_FAILED: OSError: bad hive")],
+)
+def test_source_outcome_carries_the_recorded_reason(error: str, expected: str) -> None:
+    """The outcome states the status alone when no reason was recorded."""
+    record = SourceRecord(name="SYSTEM", status=SourceStatus.OPEN_FAILED, error=error)
+
+    assert record.outcome == expected
 
 
-def test_allow_rule_empty_matches_nothing() -> None:
-    """An unconfigured rule suppresses nothing rather than allowlisting everything."""
-    rule = FilterRule()
-    finding = Finding(value="anything", path="anywhere")
-    assert rule.matches(finding) is False
+@pytest.mark.parametrize(
+    ("check_id", "artifact", "expected"),
+    [
+        ("run_keys", "", "run_keys"),
+        ("", "registry key Run", "registry key Run"),
+        ("ghost_task", "C:\\Tasks\\Bad", "ghost_task artifact C:\\Tasks\\Bad"),
+    ],
+)
+def test_failure_label_names_the_check_the_artifact_or_both(
+    check_id: str, artifact: str, expected: str
+) -> None:
+    """A failure is named on one line by whichever of its parts are known."""
+    failure = CheckFailure(check_id=check_id, artifact=artifact, error="boom")
+
+    assert failure.label == expected
 
 
-def test_allow_rule_value_equals() -> None:
-    """Anchored patterns match case-insensitively, since Windows casing varies."""
-    rule = FilterRule(value_matches=r"^explorer\.exe$")
-    assert rule.matches(Finding(value="explorer.exe")) is True
-    assert rule.matches(Finding(value="EXPLORER.EXE")) is True
-    assert rule.matches(Finding(value="notepad.exe")) is False
-
-
-def test_allow_rule_value_contains() -> None:
-    """Unanchored patterns search anywhere in the value, keeping SysWOW64 distinct."""
-    rule = FilterRule(value_matches=r"system32")
-    assert rule.matches(Finding(value="C:\\Windows\\system32\\foo.exe")) is True
-    assert rule.matches(Finding(value="C:\\Windows\\SysWOW64\\foo.exe")) is False
-
-
-def test_allow_rule_path_equals() -> None:
-    """Anchoring keeps a Run rule from also allowlisting RunOnce."""
-    rule = FilterRule(path_matches=r"^HKLM\\Software\\Run$")
-    assert rule.matches(Finding(path="HKLM\\Software\\Run")) is True
-    assert rule.matches(Finding(path="hklm\\software\\run")) is True
-    assert rule.matches(Finding(path="HKLM\\Software\\RunOnce")) is False
-
-
-def test_allow_rule_path_contains() -> None:
-    """Without anchors one rule covers a family of keys: Run and RunOnce alike."""
-    rule = FilterRule(path_matches=r"Run")
-    assert rule.matches(Finding(path="HKLM\\Software\\Run")) is True
-    assert rule.matches(Finding(path="HKLM\\Software\\RunOnce")) is True
-    assert rule.matches(Finding(path="HKLM\\Software\\Services")) is False
-
-
-def test_allow_rule_signer_match() -> None:
-    """Signer text is compared case-insensitively, as certificate casing varies."""
-    rule = FilterRule(signer="Microsoft Corporation")
-    assert rule.matches(Finding(signer="Microsoft Corporation")) is True
-    assert rule.matches(Finding(signer="microsoft corporation")) is True
-
-
-def test_allow_rule_signer_fail_open_when_empty() -> None:
-    """An unresolved signature is not credited as the trusted signer."""
-    rule = FilterRule(signer="Microsoft Corporation")
-    assert rule.matches(Finding(signer="")) is False
-
-
-def test_allow_rule_hash_match() -> None:
-    """Hash comparison ignores case, since tools emit hex in both."""
-    rule = FilterRule(hash="abc123")
-    assert rule.matches(Finding(sha256="ABC123")) is True
-    assert rule.matches(Finding(sha256="def456")) is False
-
-
-def test_allow_rule_and_logic_all_must_match() -> None:
-    """Conditions are ANDed, so a broad path rule cannot allowlist on its own."""
-    rule = FilterRule(
-        value_matches=r"^explorer\.exe$",
-        path_matches=r"Winlogon",
+def test_severity_rank_rises_from_info_to_high() -> None:
+    """The rank is what --min-severity compares, so its order is the contract."""
+    assert (
+        Severity.INFO.rank
+        < Severity.LOW.rank
+        < Severity.MEDIUM.rank
+        < Severity.HIGH.rank
     )
-    both = Finding(value="explorer.exe", path="HKLM\\Winlogon")
-    assert rule.matches(both) is True
-
-    wrong_value = Finding(value="notepad.exe", path="HKLM\\Winlogon")
-    assert rule.matches(wrong_value) is False
-
-    wrong_path = Finding(value="explorer.exe", path="HKLM\\Run")
-    assert rule.matches(wrong_path) is False
 
 
-def test_match_result_full_when_all_conditions_match() -> None:
-    """A rule with every condition satisfied is a clean hit, not a partial one."""
-    rule = FilterRule(value_matches=r"^explorer\.exe$", path_matches=r"Winlogon")
-    finding = Finding(value="explorer.exe", path="HKLM\\Winlogon")
-    assert rule.match_result(finding) == MatchResult.FULL
-
-
-def test_match_result_partial_when_core_passes_signer_fails() -> None:
-    """PARTIAL marks a near-miss so an unverifiable signature stays visible."""
-    rule = FilterRule(value_matches=r"^explorer\.exe$", signer="Unknown")
-    finding = Finding(value="explorer.exe", signer="")
-    assert rule.match_result(finding) == MatchResult.PARTIAL
-
-
-def test_match_result_none_when_core_fails() -> None:
-    """One failed core condition sinks the whole rule; there is no partial credit."""
-    rule = FilterRule(value_matches=r"^explorer\.exe$", path_matches=r"Winlogon")
-    finding = Finding(value="explorer.exe", path="HKLM\\Run")
-    assert rule.match_result(finding) == MatchResult.NONE
-
-
-def test_match_result_none_when_no_conditions_match() -> None:
-    """An unrelated finding never reaches PARTIAL and is not surfaced at all."""
-    rule = FilterRule(value_matches=r"^explorer\.exe$", path_matches=r"Winlogon")
-    finding = Finding(value="notepad.exe", path="HKLM\\Run")
-    assert rule.match_result(finding) == MatchResult.NONE
-
-
-def test_match_result_none_for_empty_rule() -> None:
-    """An empty rule scores NONE, so a blank config suppresses nothing."""
-    rule = FilterRule()
-    finding = Finding(value="anything", path="anywhere")
-    assert rule.match_result(finding) == MatchResult.NONE
-
-
-def test_match_result_none_when_core_fails_signer_matches() -> None:
-    """A matching signer cannot promote a failed path condition to a near-miss."""
-    rule = FilterRule(path_matches=r"Winlogon", signer="Microsoft")
-    finding = Finding(path="HKLM\\Run", signer="Microsoft Windows")
-    assert rule.match_result(finding) == MatchResult.NONE
-
-
-def test_match_result_none_when_only_signer_fails() -> None:
-    """A sole signer condition that fails is a plain miss, never a near-miss."""
-    rule = FilterRule(signer="Unknown")
-    finding = Finding(signer="Microsoft Windows")
-    assert rule.match_result(finding) == MatchResult.NONE
-
-
-def test_match_result_full_when_only_signer_matches() -> None:
-    """A signer-only rule can reach FULL on its own, without a value or path test."""
-    rule = FilterRule(signer="Microsoft")
-    finding = Finding(signer="Microsoft Windows")
-    assert rule.match_result(finding) == MatchResult.FULL
-
-
-_MS_RULE = FilterRule(signer="Microsoft", not_lolbin=True)
-
-
-def test_signed_microsoft_not_lolbin_suppressed() -> None:
-    """The default Microsoft rule suppresses the ordinary signed OS binary noise."""
-    finding = Finding(
-        value="svchost.exe",
-        signer="Microsoft Windows",
-        is_lolbin=False,
-        is_in_os_directory=True,
+def test_report_lists_the_sources_that_cost_coverage() -> None:
+    """Only a failed source and an essential absent one count as lost."""
+    failed = SourceRecord(name="SYSTEM", status=SourceStatus.OPEN_FAILED)
+    essential = SourceRecord(
+        name="SOFTWARE", status=SourceStatus.NOT_COLLECTED, essential=True
     )
-    assert _MS_RULE.matches(finding) is True
-
-
-def test_unsigned_not_in_os_dir_not_suppressed() -> None:
-    """An unsigned binary under a user profile survives the Microsoft signer rule."""
-    finding = Finding(
-        value=r"C:\Users\test\malware.exe",
-        signer="",
-        is_lolbin=False,
-        is_in_os_directory=False,
+    report = ScanReport(
+        inventory=(
+            SourceRecord(name="SAM", status=SourceStatus.NOT_COLLECTED),
+            failed,
+            SourceRecord(name="SECURITY", status=SourceStatus.OPENED),
+            essential,
+        )
     )
-    assert _MS_RULE.matches(finding) is False
+
+    assert report.lost_sources == (failed, essential)
 
 
-def test_lolbin_signed_microsoft_in_system32_not_suppressed() -> None:
-    """A LOLBin escapes the Microsoft rule however well signed it is."""
-    finding = Finding(
-        value="powershell.exe",
-        signer="Microsoft Windows",
-        is_lolbin=True,
-        is_in_os_directory=True,
+@pytest.mark.parametrize(
+    ("mitre_id", "page"),
+    [
+        ("T1053", "https://attack.mitre.org/techniques/T1053/"),
+        ("T1547.001", "https://attack.mitre.org/techniques/T1547/001/"),
+    ],
+)
+def test_reference_links_lead_with_the_technique_page(mitre_id: str, page: str) -> None:
+    """A sub-technique links to its own page, then the check's further reading."""
+    definition: CheckDefinition[str] = CheckDefinition(
+        id="demo",
+        technique="Demo",
+        mitre_id=mitre_id,
+        description="A demo check.",
+        references=("https://example.com/writeup",),
     )
-    assert _MS_RULE.matches(finding) is False
+
+    assert definition.reference_links == (page, "https://example.com/writeup")
 
 
-def test_lolbin_in_os_dir_not_suppressed() -> None:
-    """An OS-directory LOLBin is exactly what the signer rule must not hide."""
-    finding = Finding(
-        value="mshta.exe",
-        signer="",
-        is_lolbin=True,
-        is_in_os_directory=True,
-    )
-    assert _MS_RULE.matches(finding) is False
+_WINLOGON = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+_RUN = "HKLM\\Software\\Run"
 
 
-def test_signer_case_insensitive() -> None:
-    """Certificate subjects arrive in mixed case and must still match the rule."""
-    finding = Finding(
-        value="test.dll",
-        signer="MICROSOFT CORPORATION",
-        is_lolbin=False,
-        is_in_os_directory=False,
-    )
-    assert _MS_RULE.matches(finding) is True
-
-
-def test_signer_substring_microsoft_windows() -> None:
-    """A Microsoft rule matches by substring, so the Windows subject is covered."""
-    finding = Finding(value="test.dll", signer="Microsoft Windows", is_lolbin=False)
-    assert _MS_RULE.matches(finding) is True
-
-
-def test_signer_substring_microsoft_corporation() -> None:
-    """One Microsoft rule spares maintaining a rule per subject line."""
-    finding = Finding(value="test.dll", signer="Microsoft Corporation", is_lolbin=False)
-    assert _MS_RULE.matches(finding) is True
-
-
-def test_signer_substring_microsoft_windows_publisher() -> None:
-    """Extra trailing words in the subject do not break the substring match."""
-    finding = Finding(
-        value="test.dll", signer="Microsoft Windows Publisher", is_lolbin=False
-    )
-    assert _MS_RULE.matches(finding) is True
-
-
-def test_none_is_lolbin_not_suppressed() -> None:
-    """An unresolved LOLBin flag is not credited as proof the binary is not one."""
-    finding = Finding(
-        value="unknown.exe",
-        signer="Microsoft Windows",
-        is_lolbin=None,
-        is_in_os_directory=True,
-    )
-    assert _MS_RULE.matches(finding) is False
-
-
-def test_value_and_signer_both_match() -> None:
-    """A rule may pin both what runs and who signed it, and both must hold."""
-    rule = FilterRule(value_matches=r"explorer\.exe", signer="Microsoft")
-    finding = Finding(value="explorer.exe", signer="Microsoft Windows")
-    assert rule.matches(finding) is True
-
-
-def test_value_match_but_unsigned_no_match() -> None:
-    """A right-named binary with no signature is not the allowlisted one."""
-    rule = FilterRule(value_matches=r"explorer\.exe", signer="Microsoft")
-    finding = Finding(value="explorer.exe", signer="")
-    assert rule.matches(finding) is False
-
-
-def test_value_match_but_wrong_signer_no_match() -> None:
-    """Naming a binary explorer.exe does not inherit the Microsoft allowlist entry."""
-    rule = FilterRule(value_matches=r"explorer\.exe", signer="Microsoft")
-    finding = Finding(value="explorer.exe", signer="Evil Corp")
-    assert rule.matches(finding) is False
+@pytest.mark.parametrize(
+    ("rule", "finding", "expected"),
+    [
+        pytest.param(
+            _rule(),
+            Finding(value="anything", path="anywhere"),
+            MatchResult.NONE,
+            id="a rule with no condition matches nothing",
+        ),
+        pytest.param(
+            _rule(value_matches=r"^explorer\.exe$"),
+            Finding(value="explorer.exe"),
+            MatchResult.FULL,
+            id="anchored value",
+        ),
+        pytest.param(
+            _rule(value_matches=r"^explorer\.exe$"),
+            Finding(value="notepad.exe"),
+            MatchResult.NONE,
+            id="anchored value, other value",
+        ),
+        pytest.param(
+            _rule(value_matches=r"system32"),
+            Finding(value="C:\\Windows\\system32\\foo.exe"),
+            MatchResult.FULL,
+            id="unanchored value is searched for anywhere",
+        ),
+        pytest.param(
+            _rule(value_matches=r"system32"),
+            Finding(value="C:\\Windows\\SysWOW64\\foo.exe"),
+            MatchResult.NONE,
+            id="unanchored value, absent",
+        ),
+        pytest.param(
+            _rule(path_matches=r"^HKLM\\Software\\Run$"),
+            Finding(path=_RUN),
+            MatchResult.FULL,
+            id="anchored path",
+        ),
+        pytest.param(
+            _rule(path_matches=r"^HKLM\\Software\\Run$"),
+            Finding(path=f"{_RUN}Once"),
+            MatchResult.NONE,
+            id="anchored path does not cover a longer key",
+        ),
+        pytest.param(
+            _rule(path_matches=r"Run"),
+            Finding(path=f"{_RUN}Once"),
+            MatchResult.FULL,
+            id="unanchored path covers a family of keys",
+        ),
+        pytest.param(
+            _rule(path_matches=r"Run"),
+            Finding(path="HKLM\\Software\\Services"),
+            MatchResult.NONE,
+            id="unanchored path, absent",
+        ),
+        pytest.param(
+            _rule(value_matches=r"^explorer\.exe$", path_matches=r"Winlogon"),
+            Finding(value="explorer.exe", path=_WINLOGON),
+            MatchResult.FULL,
+            id="value and path both hold",
+        ),
+        pytest.param(
+            _rule(value_matches=r"^explorer\.exe$", path_matches=r"Winlogon"),
+            Finding(value="notepad.exe", path=_WINLOGON),
+            MatchResult.NONE,
+            id="value fails beside a matching path",
+        ),
+        pytest.param(
+            _rule(value_matches=r"^explorer\.exe$", path_matches=r"Winlogon"),
+            Finding(value="explorer.exe", path=_RUN),
+            MatchResult.NONE,
+            id="path fails beside a matching value",
+        ),
+        pytest.param(
+            _rule(hash="abc123"),
+            Finding(sha256="ABC123"),
+            MatchResult.FULL,
+            id="hash compares without regard to case",
+        ),
+        pytest.param(
+            _rule(hash="abc123"),
+            Finding(sha256="def456"),
+            MatchResult.NONE,
+            id="other hash",
+        ),
+        pytest.param(
+            _rule(value_matches=r"explorer", hash="abc123"),
+            Finding(value="explorer.exe", sha256="def456"),
+            MatchResult.NONE,
+            id="hash fails beside a matching value",
+        ),
+        pytest.param(
+            _rule(signer="Microsoft Corporation"),
+            Finding(signer="MICROSOFT CORPORATION"),
+            MatchResult.FULL,
+            id="signer compares without regard to case",
+        ),
+        pytest.param(
+            _rule(signer="Microsoft"),
+            Finding(signer="Microsoft Windows Publisher"),
+            MatchResult.FULL,
+            id="signer is a substring of the subject",
+        ),
+        pytest.param(
+            _rule(signer="Microsoft"),
+            Finding(signer=""),
+            MatchResult.NONE,
+            id="signer alone, file unsigned",
+        ),
+        pytest.param(
+            _rule(signer="Microsoft"),
+            Finding(signer="Evil Corp"),
+            MatchResult.NONE,
+            id="signer alone, other signer",
+        ),
+        pytest.param(
+            _rule(value_matches=r"explorer\.exe", signer="Microsoft"),
+            Finding(value="explorer.exe", signer="Microsoft Windows"),
+            MatchResult.FULL,
+            id="value and signer both hold",
+        ),
+        pytest.param(
+            _rule(value_matches=r"explorer\.exe", signer="Microsoft"),
+            Finding(value="explorer.exe", signer=""),
+            MatchResult.PARTIAL,
+            id="value holds, file unsigned",
+        ),
+        pytest.param(
+            _rule(value_matches=r"explorer\.exe", signer="Microsoft"),
+            Finding(value="explorer.exe", signer="Evil Corp"),
+            MatchResult.PARTIAL,
+            id="value holds, other signer",
+        ),
+        pytest.param(
+            _rule(hash="abc123", signer="Microsoft"),
+            Finding(sha256="abc123", signer=""),
+            MatchResult.PARTIAL,
+            id="hash holds, file unsigned",
+        ),
+        pytest.param(
+            _rule(path_matches=r"Winlogon", signer="Microsoft"),
+            Finding(path=_RUN, signer="Microsoft Windows"),
+            MatchResult.NONE,
+            id="a matching signer cannot rescue a failed path",
+        ),
+    ],
+)
+def test_filter_rule_match_result(
+    rule: FilterRule, finding: Finding, expected: MatchResult
+) -> None:
+    """Value, path and hash must all hold; a failed signer alone leaves PARTIAL."""
+    assert rule.match_result(finding) is expected

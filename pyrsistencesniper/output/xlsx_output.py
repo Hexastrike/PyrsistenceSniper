@@ -2,109 +2,79 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from typing import IO, Any
+from collections.abc import Sequence
+from typing import IO
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from pyrsistencesniper.core.models import CheckFailure, HiveRecord, ScanReport
-from pyrsistencesniper.output.base import (
-    CORE_FIELDS,
-    OutputBase,
-    integrity_rows,
-    label_for,
-    sanitize_cell,
-)
+from pyrsistencesniper.core.models import ScanReport
+from pyrsistencesniper.output.rows import COLUMNS, report_rows, sanitize_cell
 
 _HEADER_FONT = Font(bold=True)
 _HEADER_FILL = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid")
 _MAX_COLUMN_WIDTH = 60
 
 
-def _write_header_row(sheet: Worksheet, labels: Iterable[str]) -> None:
-    """Write a styled, frozen header row across the top of a sheet."""
-    for column_index, label in enumerate(labels, start=1):
-        cell = sheet.cell(row=1, column=column_index, value=label)
+def _write_sheet(
+    sheet: Worksheet,
+    headings: Sequence[str],
+    rows: Sequence[Sequence[object]],
+    *,
+    fit_columns: bool = False,
+) -> None:
+    """Write a styled, frozen header row and the sanitized rows beneath it."""
+    widths = [len(heading) for heading in headings]
+    for column, heading in enumerate(headings, start=1):
+        cell = sheet.cell(row=1, column=column, value=heading)
         cell.font = _HEADER_FONT
         cell.fill = _HEADER_FILL
     sheet.freeze_panes = "A2"
+    for row_number, values in enumerate(rows, start=2):
+        for column, value in enumerate(values, start=1):
+            text = sanitize_cell(value)
+            sheet.cell(row=row_number, column=column, value=text)
+            widths[column - 1] = max(widths[column - 1], len(text))
+    if fit_columns:
+        for column, width in enumerate(widths, start=1):
+            letter = get_column_letter(column)
+            sheet.column_dimensions[letter].width = min(width + 2, _MAX_COLUMN_WIDTH)
 
 
-def _write_rows(sheet: Worksheet, rows: Iterable[Sequence[object]]) -> None:
-    """Write sanitized data rows beneath the header row."""
-    for row_index, values in enumerate(rows, start=2):
-        for column_index, value in enumerate(values, start=1):
-            sheet.cell(row=row_index, column=column_index, value=sanitize_cell(value))
+def write(report: ScanReport, out: IO[bytes]) -> None:
+    """Write a workbook: the findings, then what the scan read and what it lost."""
+    workbook = Workbook()
+    _write_sheet(
+        workbook.active,
+        list(COLUMNS.values()),
+        [[row[field] for field in COLUMNS] for row in report_rows(report)],
+        fit_columns=True,
+    )
+    workbook.active.title = "Findings"
 
-
-class XlsxOutput(OutputBase):
-    """Writes findings as a styled XLSX workbook."""
-
-    binary = True
-
-    def _write(self, report: ScanReport, out: IO[Any]) -> None:
-        fieldnames = list(CORE_FIELDS)
-        rows = [
-            *integrity_rows(report),
-            *self._flatten_results(report.findings),
-        ]
-
-        workbook = Workbook()
-        sheet = workbook.active
-        sheet.title = "Findings"
-        _write_header_row(sheet, (label_for(name) for name in fieldnames))
-        _write_rows(sheet, ([row.get(name, "") for name in fieldnames] for row in rows))
-        self._fit_columns(sheet, fieldnames, len(rows))
-
-        if report.inventory:
-            self._write_hive_sheet(workbook, report.inventory)
-        if report.failures:
-            self._write_failure_sheet(workbook, report.failures)
-
-        workbook.save(out)
-
-    @staticmethod
-    def _fit_columns(sheet: Worksheet, fieldnames: list[str], row_count: int) -> None:
-        """Widen each column to its longest cell, up to a readable maximum."""
-        for column_index, name in enumerate(fieldnames, start=1):
-            widest = len(label_for(name))
-            for row_index in range(2, row_count + 2):
-                value = sheet.cell(row=row_index, column=column_index).value
-                if value is not None:
-                    widest = max(widest, len(str(value)))
-            letter = get_column_letter(column_index)
-            sheet.column_dimensions[letter].width = min(widest + 2, _MAX_COLUMN_WIDTH)
-
-    @staticmethod
-    def _write_hive_sheet(
-        workbook: Workbook, inventory: tuple[HiveRecord, ...]
-    ) -> None:
-        """Append a sheet naming every hive the scan expected and what it got."""
-        sheet = workbook.create_sheet("Hives")
-        _write_header_row(sheet, ("Hive", "User", "Status", "Dirty", "Path", "Error"))
-        _write_rows(
-            sheet,
+    if report.inventory:
+        _write_sheet(
+            workbook.create_sheet("Sources"),
+            ("Source", "User", "Status", "Caveat", "Path", "Error"),
             [
                 (
                     record.name,
                     record.owner,
                     record.status.value,
-                    "yes" if record.dirty else "",
+                    record.caveat,
                     record.path,
                     record.error,
                 )
-                for record in inventory
+                for record in report.inventory
             ],
         )
+    if report.failures:
+        _write_sheet(
+            workbook.create_sheet("Failed Checks"),
+            ("Check", "Error"),
+            [(failure.label, failure.error) for failure in report.failures],
+        )
 
-    @staticmethod
-    def _write_failure_sheet(
-        workbook: Workbook, failures: tuple[CheckFailure, ...]
-    ) -> None:
-        """Append a sheet naming every check that raised and produced no findings."""
-        sheet = workbook.create_sheet("Failed Checks")
-        _write_header_row(sheet, ("Check", "Error"))
-        _write_rows(sheet, [(failure.label, failure.error) for failure in failures])
+    workbook.save(out)

@@ -1,4 +1,4 @@
-# PyrsistenceSniper: Offline Windows Persistence Detection
+# PyrsistenceSniper: Offline Windows and Linux Persistence Detection
 
 [![PyPI](https://img.shields.io/pypi/v/pyrsistencesniper?color=blue)](https://pypi.org/project/pyrsistencesniper/)
 [![CI](https://github.com/Hexastrike/PyrsistenceSniper/actions/workflows/ci.yml/badge.svg)](https://github.com/Hexastrike/PyrsistenceSniper/actions/workflows/ci.yml)
@@ -9,17 +9,18 @@
 
 We took PersistenceSniper, merged it with Python, and misspelled it on purpose. Meet **Py**rsistenceSniper.
 
-Point it at a KAPE dump, a Velociraptor collection, or a mounted disk image and get offline Windows persistence detection in seconds. No live system access, no admin privileges, no PowerShell. Runs on Windows, Linux, and macOS.
+Point it at a KAPE dump, a Velociraptor or UAC collection, or a mounted disk image and get offline persistence detection for Windows and Linux in seconds. No live system access, no admin privileges, no PowerShell. Runs on Windows, Linux, and macOS.
 
 ## 🚀 Key Features
 
-- **Wide persistence coverage**: 130 checks across 11 MITRE ATT&CK techniques, covering Run keys, services, COM hijacking, scheduled tasks, WMI subscriptions, Office add-ins, IFEO injection, accessibility backdoors, startup folders, LSA packages, and more.
-- **Signature-based filtering**: Authenticode signatures separate real persistence from OS defaults, instead of value-based whitelists that miss swapped binaries and DLL proxying.
+- **Wide persistence coverage**: 130 checks across 11 MITRE ATT&CK techniques. Run keys, services, COM hijacking, scheduled tasks, WMI subscriptions, Office add-ins, IFEO injection, accessibility backdoors, startup folders, LSA packages, and more on Windows. Cron, systemd services, and SSH keys on Linux.
+- **Windows and Linux, one command**: The operating system is detected from the layout of the collection.
+- **Signature-based filtering**: On Windows, Authenticode signatures that verify against the file separate real persistence from OS defaults. This catches swapped binaries and DLL proxying, which value-based whitelists miss.
 - **Custom detection profiles**: YAML allow and block rules, globally or per check.
-- **Finding context**: Every finding carries file existence, SHA-256, signer, LOLBin classification, and an approximate last-change timestamp.
+- **Finding context**: Every finding carries file existence, SHA-256, LOLBin classification, and an approximate last-change timestamp. Windows findings add the signer.
 - **Flexible output**: Console, CSV, HTML, and XLSX.
 - **Extensible plugin system**: A new persistence check is one file, usually declarative.
-- **Speed**: Native registry parsing via libregf. Scans complete in roughly 10 to 30 seconds on heavily used systems.
+- **Speed**: Native registry parsing via libregf. Windows scans complete in roughly 10 to 30 seconds on heavily used systems, Linux scans in a few seconds.
 
 ## 📦 Installation
 
@@ -55,28 +56,33 @@ docker run --rm -v /path/to/triage:/evidence:ro -v "$PWD/out":/out pyrsistencesn
 
 ## 🎯 Usage
 
-The `path` argument is the root of your forensic collection, wherever the `Windows/` directory lives: KAPE output, Velociraptor collections, mounted E01s, raw directory copies. As long as the hives and filesystem artifacts sit at their expected paths relative to the root, PyrsistenceSniper will find them.
+```
+python -m pyrsistencesniper [options] path
+```
 
-```
-python -m pyrsistencesniper [-h] [--hostname HOSTNAME] [--format {console,csv,html,xlsx}]
-                            [--output OUTPUT] [--profile PROFILE]
-                            [--technique TECHNIQUE [TECHNIQUE ...]] [--list-checks]
-                            [--update-lolbins] [--min-severity {info,low,medium,high}]
-                            [--mft MFT] [--no-timeline] [-v] [path]
-```
+The `path` argument is the root of your forensic collection. As long as the artifacts sit at their expected paths relative to that root, PyrsistenceSniper will find them.
+
+| System | Root is the folder that holds | Typical sources |
+|--------|-------------------------------|-----------------|
+| Windows | `Windows/` | KAPE output, Velociraptor collections, mounted E01s, raw directory copies |
+| Linux | `etc/` | UAC collections (`[root]`), Velociraptor collections (`uploads/auto`), mounted images |
+
+The operating system is detected from that layout. If it matches neither, name the system with `--os`.
 
 | Flag | Description |
 |------|-------------|
+| `--os {windows,linux}` | Operating system of the collection (default: detected from its layout) |
 | `--format {console,csv,html,xlsx}` | Output format (default: `console`) |
-| `--output FILE` | Write output to file instead of stdout |
-| `--profile FILE` | YAML detection profile for allow/block overrides |
+| `--output FILE` | Write the report to a file (default: stdout). Required for `xlsx` |
+| `--profile FILE` | YAML detection profile. Replaces the built-in allow/block rules; a file that is missing or malformed stops the scan |
 | `--technique ID [...]` | Filter by MITRE ATT&CK technique or check ID |
-| `--hostname NAME` | Override hostname (otherwise read from SYSTEM hive) |
-| `--list-checks` | List all available checks and exit |
-| `--update-lolbins` | Download the latest LOLBin list from the LOLBAS project |
 | `--min-severity {info,low,medium,high}` | Minimum severity to include (default: `medium`). Use `info` to show everything |
-| `--mft FILE` | Externally collected `$MFT` for change timestamps. Takes precedence over one auto-discovered in the collection |
+| `--hostname NAME` | Override hostname (otherwise read from the collection) |
+| `--mft FILE` | Windows: externally collected `$MFT` for change timestamps. Takes precedence over one auto-discovered in the collection |
+| `--bodyfile FILE` | Linux: bodyfile for file existence, link targets and change timestamps. Takes precedence over one auto-discovered beside the root |
 | `--no-timeline` | Skip last-change timestamp resolution |
+| `--list-checks` | List all available checks and exit |
+| `--update-lolbins` | Download the LOLBin lists (LOLBAS for Windows, GTFOBins for Linux) into the user cache and exit |
 | `-v, --verbose` | Enable debug logging to stderr |
 
 ### Examples
@@ -84,6 +90,9 @@ python -m pyrsistencesniper [-h] [--hostname HOSTNAME] [--format {console,csv,ht
 ```bash
 # Scan a KAPE collection
 python -m pyrsistencesniper /mnt/case042/C
+
+# Scan a UAC collection of a Linux host
+python -m pyrsistencesniper '/mnt/case042/uac-web01/[root]'
 
 # Export as CSV for stacking across multiple systems
 python -m pyrsistencesniper /mnt/case042/C --format csv --output host1.csv
@@ -103,13 +112,22 @@ python -m pyrsistencesniper /mnt/case042/C --profile ./profiles/customer_baselin
 # Correlate change times against an externally collected $MFT
 python -m pyrsistencesniper /mnt/case042/C --mft /mnt/case042/'$MFT' --format html --output report.html
 
+# Scan a mounted Linux image with a bodyfile made from it
+python -m pyrsistencesniper /mnt/case042/web01 --bodyfile /mnt/case042/web01.body
+
 # List all available persistence checks
 python -m pyrsistencesniper --list-checks
 ```
 
+### Linux collections
+
+A triage collection usually leaves out the system's programs, and symbolic links often get lost when it is collected or unpacked. A bodyfile closes that gap. It is The Sleuth Kit's listing of every file with its mode, owner, link target and inode times, taken from the original filesystem. UAC writes one into its `bodyfile/` folder, and `fls -r -m / <device>` makes one from a disk image. A bodyfile beside the root is picked up automatically when it describes the same host.
+
+With a bodyfile, a finding shows whether its target exists, where a link points, whether a systemd unit is enabled, and when its file last changed. Without one, those fields stay blank and there are no change timestamps.
+
 ### Standalone artifact scanning
 
-Pass a single hive file directly, no directory structure needed:
+Pass a single Windows hive file directly, no directory structure needed:
 
 ```bash
 # Scan a standalone NTUSER.DAT
@@ -124,77 +142,103 @@ python -m pyrsistencesniper /path/to/SOFTWARE --format csv --output results.csv
 
 Supported standalone artifacts: `SYSTEM`, `SOFTWARE`, `SAM`, `SECURITY`, `NTUSER.DAT`, `UsrClass.dat`, `DEFAULT`, `Amcache.hve`.
 
-PyrsistenceSniper auto-detects standalone mode and runs only the checks that apply to the given hive. Resolution features (file existence, hashes, signatures) are unavailable there, since there is no filesystem to cross-reference.
+PyrsistenceSniper auto-detects standalone mode and runs only the checks that apply to the given hive. A single hive comes without a filesystem, so file existence, hashes and signers stay empty.
 
 ## 🔍 How It Works
 
 PyrsistenceSniper runs each finding through a multi-stage pipeline:
 
-1. **Plugin execution**: Each check scans registry hives, filesystem artifacts, scheduled task XMLs, or WMI repositories for persistence indicators.
-2. **Resolution**: Findings are enriched with file existence, SHA-256 hash, Authenticode signer, LOLBin classification, OS directory detection, and short triage notes.
-3. **Severity classification**: Each finding is classified as `HIGH` (block rule match), `MEDIUM` (no rules match), `LOW` (partial allow match), or `INFO` (full allow match), then filtered by `--min-severity`. Plugins also reject invalid data (empty values, non-executable flags) unconditionally. In most environments this cuts output by 80 to 90%.
-4. **Change timeline**: Each finding gets an approximate last-change timestamp from `$MFT` records and event logs.
+1. **Plugin execution**: Each check reads the artifacts it knows. Registry hives, scheduled task XMLs, and WMI repositories on Windows. Cron tables, systemd units, and `authorized_keys` files on Linux.
+2. **Resolution**: Findings are enriched with file existence, SHA-256 hash, signer, LOLBin classification, OS directory detection, and short triage notes.
+3. **Severity classification**: Each finding is classified as `HIGH` (block rule match), `MEDIUM` (no rules match), `LOW` (partial allow match), or `INFO` (full allow match), then filtered by `--min-severity`. Plugins also reject invalid data (empty values, non-executable flags) unconditionally. On Windows this cuts output by 80 to 90% in most environments.
+4. **Change timeline**: Each finding gets an approximate last-change timestamp, taken only from evidence that copying cannot rewrite.
 5. **Output**: Findings are rendered in the requested format.
 
-Each finding carries:
+Console output groups findings by MITRE technique and warns when an evidence source or a check produced nothing because it failed. CSV, XLSX and HTML list those gaps as `ERROR` rows ahead of the findings. CSV and XLSX include all columns. HTML produces a standalone report: searchable, sortable, with a chevron on every row that expands the full finding and every timestamp candidate that was considered.
 
-| Field | Description |
-|-------|-------------|
-| `path` | Registry key or file path |
-| `value` | Registry value, command line, or DLL path |
-| `technique` | Human-readable technique name |
-| `mitre_id` | MITRE ATT&CK technique ID |
-| `access_gained` | `USER` or `SYSTEM` |
-| `severity` | `INFO`, `LOW`, `MEDIUM`, or `HIGH` |
-| `last_change` | Approximate UTC time the mechanism last changed |
-| `change_source` | Which evidence set `last_change` (`$MFT` or `event log`) |
-| `change_evidence` | Why `last_change` holds what it holds |
-| `sha256` | SHA-256 hash of the referenced binary |
-| `signer` | Authenticode signer name |
-| `is_lolbin` | Whether the entry executes via a known LOLBin, as launcher or payload |
-| `launcher` | The launcher the value proxies through, empty when it runs its image directly |
-| `exists` | Whether the referenced file exists on disk |
+### Output columns
 
-`is_lolbin` describes **how the entry executes**, not just what it points at. A value like
-`rundll32.exe C:\ProgramData\evil.dll,Start` resolves its payload to the DLL, which is what
-gets hashed and signer-checked, while `is_lolbin` stays true and `launcher` records
-`rundll32.exe`. Adding an argument cannot make a finding look less suspicious than the bare
-tool would.
+| Column | Description |
+|--------|-------------|
+| `Path` | Registry key or file the entry was read from |
+| `Value` | Registry value, command line, or DLL path |
+| `Technique`, `MITRE ID` | Human-readable technique name and its ATT&CK ID |
+| `Access Gained` | `USER` or `SYSTEM` on Windows, `USER` or `ROOT` on Linux |
+| `Severity` | `INFO`, `LOW`, `MEDIUM`, or `HIGH`. `ERROR` rows report something the scan could not read or a limit of the collection |
+| `Last Change`, `Change Source`, `Change Evidence` | Approximate UTC time the mechanism last changed, which evidence set it, and why the cell holds what it holds |
+| `Exists`, `SHA256` | Whether the referenced file exists on disk, and its hash |
+| `Signer` | Authenticode signer name (Windows). Filled only when the embedded signature verifies against the file, or a catalog in the collection lists the file's own hash |
+| `LOLBin`, `Launcher` | Whether the entry executes via a known LOLBin, and the launcher the value proxies through |
+| `Builtin`, `OS Directory` | Whether the file is a known built-in Windows process, and whether it sits in a system directory |
+| `Triage Notes` | Why the resolved file deserves a second look |
+| `Check ID`, `Description`, `References`, `Hostname` | Which check fired, what the technique does, where to read more, and on which host |
 
-The LOLBin set is the LOLBAS project's list plus the shells LOLBAS deliberately omits
-(`powershell.exe`, `pwsh.exe`, `cmd.exe`). LOLBAS excludes them because a shell is not a
-binary repurposed to do something it was not built for; for persistence triage a payload
-launched through PowerShell is exactly as notable as one launched through `mshta`.
+### LOLBin classification
 
-Console output groups findings by MITRE technique and warns when a hive or check produced nothing because it failed. CSV and XLSX include all fields. HTML produces a standalone report: searchable, sortable, with a chevron on every row that expands the full finding and every timestamp candidate that was considered.
+`LOLBin` describes **how the entry executes**. A value like `rundll32.exe C:\ProgramData\evil.dll,Start` resolves its payload to the DLL, which is what gets hashed and signer-checked, while `LOLBin` stays true and `Launcher` records `rundll32.exe`.
+
+On Windows the LOLBin set is the [LOLBAS](https://lolbas-project.github.io/) list plus the shells LOLBAS leaves out (`powershell.exe`, `pwsh.exe`, `cmd.exe`). For persistence triage a payload launched through PowerShell is as notable as one launched through `mshta`.
+
+On Linux the set is the [GTFOBins](https://gtfobins.org/) list. An entry is flagged when the program it runs or its interpreter is on it, so `python3 /opt/job.py` counts through `python`.
+
+> **Note:** Both lists are downloaded on request. Run `python -m pyrsistencesniper --update-lolbins` once to store them in the user cache, and again whenever you want them refreshed. Until then the `LOLBin` column is empty.
 
 ### Last change timestamps
 
-The `Last Change` and `Change Source` columns approximate when each persistence mechanism was last modified. A timestamp appears only when it comes from evidence that copying cannot rewrite: a file's `$MFT` record, or a matching event log entry (task creation `4698`/`106`, service install `7045`). Plugins declare which artifact and which events date their findings; otherwise a file-backed finding falls back to its own `$MFT` record, and a registry finding stays blank.
+`Last Change` approximates when each persistence mechanism was last modified. A timestamp appears only when it comes from evidence that copying cannot rewrite:
 
-Two sources are excluded on purpose. Filesystem modification times can be copy times in a repacked collection, indistinguishable from the originals. Registry key write times stamp the key, not the value, so any value in a shared key bumps them. An empty cell is the honest answer in both cases.
+| System | Evidence | Dates |
+|--------|----------|-------|
+| Windows | A file's `$MFT` record | File-backed findings |
+| Windows | A matching event log entry: task registered, updated or deleted (`4698`, `4699`, `106`, `140`, `141`), service installed (`7045`) | Scheduled tasks and services |
+| Windows | A Sysmon registry value event (`13`) that names the value | Registry findings, where Sysmon was logging |
+| Linux | A file's bodyfile entry | The file a finding was read from |
 
-`Change Evidence` says which kind of empty a blank cell is. `NOT_APPLICABLE`: nothing could ever date this kind of finding. `NO_ARTIFACT`: evidence was declared, but the `$MFT` or event log it needs was absent or cleared, so going back for that artifact would fill the cell. `NO_MATCH`: the artifact was read and had nothing to say about this entry. `REJECTED`: times were found and every one of them was implausible.
+Plugins declare which artifact and which events date their findings. Otherwise a file-backed finding falls back to its own record and a registry finding to the Sysmon event that recorded the write, so it stays blank on a host without Sysmon.
 
-Supply an externally collected `$MFT` with `--mft` (it wins over one auto-discovered in the collection), or turn the pass off with `--no-timeline`.
+Two sources are left out. The modification times of collected files can be copy times in a repacked collection. Registry key write times stamp the whole key, so any value in a shared key changes them. Those cells stay empty.
+
+On Linux the timestamp candidate shown in the HTML report also carries the inode change and creation times where the filesystem kept them, with a backdating hint when the content time is older than the file itself.
+
+`Change Evidence` is `RESOLVED` when the cell holds a time. For an empty cell it gives the reason:
+
+| Value | Meaning |
+|-------|---------|
+| `NOT_RUN` | The timeline pass was switched off with `--no-timeline` |
+| `NOT_APPLICABLE` | Nothing could ever date this kind of finding |
+| `NO_ARTIFACT` | Evidence was declared, but the `$MFT`, event log, or bodyfile it needs was absent or cleared. Going back for that artifact would fill the cell |
+| `NO_MATCH` | The artifact was read and had nothing to say about this entry |
+| `REJECTED` | Times were found and every one of them was implausible |
+
+Supply an externally collected `$MFT` with `--mft` or a bodyfile with `--bodyfile` (either wins over an auto-discovered one), or turn the pass off with `--no-timeline`.
 
 ## 🛡️ Supported Checks
 
-130 persistence checks across 11 MITRE ATT&CK techniques. Run `python -m pyrsistencesniper --list-checks` for the same list in the terminal.
+130 persistence checks across 11 MITRE ATT&CK techniques: 125 for Windows and 5 for Linux. Run `python -m pyrsistencesniper --list-checks` for every check with its ID and sub-technique. The ID is what `--technique` and per-check profile rules take, and every finding carries it in the `Check ID` column.
 
-| MITRE ID | Technique | Checks |
+### Windows
+
+| MITRE ID | Technique | Covers |
 |----------|-----------|--------|
-| T1037 | Boot/Logon Initialization Scripts | `gp_scripts`, `logon_scripts` |
-| T1053 | Scheduled Task/Job | `ghost_task`, `hidden_scheduled_task`, `scheduled_task_files` |
-| T1098 | Account Manipulation | `admin_group_membership`, `rid_hijacking`, `rid_suborner` |
-| T1137 | Office Application Startup | `office_addins`, `office_ai_hijack`, `office_dll_override`, `office_templates`, `office_test_dll`, `outlook_home_page`, `vba_monitors` |
-| T1197 | BITS Jobs | `bits_notify_command` |
-| T1543 | Create or Modify System Process | `service_failure_command`, `windows_service_dll`, `windows_service_image_path` |
-| T1546 | Event Triggered Execution | `accessibility_tools`, `ae_debug`, `ae_debug_protected`, `amsi_providers`, `app_paths`, `appcert_dlls`, `appinit_dlls`, `assistive_technology`, `cmd_autorun`, `com_treat_as`, `disk_cleanup_handler`, `dotnet_dbg_managed_debugger`, `error_handler_cmd`, `explorer_clsid_hijack`, `file_association_hijack`, `ifeo_debugger`, `ifeo_delegated_ntdll`, `ifeo_silent_process_exit`, `installed_sdb`, `lsm_debugger`, `netsh_helper`, `power_automate`, `powershell_profiles`, `protocol_handler_hijack`, `recycle_bin_com_extension`, `screensaver`, `search_protocol_handler`, `shared_task_scheduler`, `shell_execute_hooks`, `shim_custom`, `telemetry_controller`, `typelib_hijack`, `wer_debugger`, `wer_hangs`, `wer_reflect_debugger`, `wer_runtime_exception`, `windows_terminal`, `wmi_event_subscription` |
-| T1547 | Boot/Logon Autostart Execution | `active_setup`, `authentication_packages`, `boot_execute`, `boot_verification_program`, `dsrm_backdoor`, `explorer_app_key`, `explorer_bho`, `explorer_context_menu`, `explorer_load`, `font_drivers`, `lsa_cfg_flags`, `lsa_run_as_ppl`, `platform_execute`, `print_monitors`, `print_processors`, `rdp_clx_dll`, `rdp_virtual_channel`, `rdp_wds_startup`, `run_keys`, `run_services`, `run_services_once`, `s0_initial_command`, `scm_extension`, `security_packages`, `session_manager_execute`, `session_manager_subsystems`, `setup_execute`, `shell_folders_startup`, `shell_launcher`, `startup_folder`, `time_providers`, `ts_initial_program`, `winlogon_appsetup`, `winlogon_gina_dll`, `winlogon_mpnotify`, `winlogon_notify_packages`, `winlogon_shell`, `winlogon_system`, `winlogon_taskman`, `winlogon_userinit`, `winlogon_vmapplet` |
-| T1556 | Modify Authentication Process | `lsa_password_filter`, `network_provider_dll` |
-| T1564 | Hide Artifacts | `hidden_account` |
-| T1574 | Hijack Execution Flow | `appdomain_manager`, `autodial_dll`, `chm_helper_dll`, `content_index_dll`, `cor_profiler`, `coreclr_profiler`, `crypto_expo_offload`, `diagtrack_dll`, `diagtrack_listener_dll`, `direct3d_dll`, `dll_search_mode`, `dotnet_framework_profiler`, `dotnet_startup_hooks`, `exclude_from_known_dlls`, `gp_extension_dlls`, `hhctrl_ocx_dll`, `known_dlls`, `known_managed_debugging_dlls`, `lsa_extensions`, `mapi32_dll_path`, `minidump_auxiliary_dlls`, `msdtc_xa_dll`, `nldp_dll`, `rdp_test_dvc_plugin`, `search_indexer_dll`, `server_level_plugin_dll`, `snmp_extension_agent`, `winsock_auto_proxy`, `wu_service_startup_dll` |
+| T1037 | Boot/Logon Initialization Scripts | Logon scripts, Group Policy scripts |
+| T1053 | Scheduled Task/Job | Scheduled task files, hidden tasks, ghost tasks |
+| T1098 | Account Manipulation | Administrators group membership, RID hijacking |
+| T1137 | Office Application Startup | Add-ins, default templates, test DLL, DLL overrides, Outlook home page, VBA monitors |
+| T1197 | BITS Jobs | Job notification commands |
+| T1543 | Create or Modify System Process | Service image paths, service DLLs, failure commands |
+| T1546 | Event Triggered Execution | WMI event subscriptions, COM hijacking, IFEO and Silent Process Exit, AeDebug and WER debuggers, accessibility features, AppInit and AppCert DLLs, application shims, AMSI providers, netsh helpers, file association and protocol handlers, screensaver, PowerShell profiles, cmd AutoRun, Windows Terminal profiles, Power Automate flows, and more |
+| T1547 | Boot/Logon Autostart Execution | Run keys, startup folders, Winlogon values, Active Setup, LSA authentication and security packages, LSA protection settings, boot and session manager execution, print monitors and processors, time providers, Explorer extensions, RDP and Terminal Services startup, Shell Launcher, and more |
+| T1556 | Modify Authentication Process | LSA password filters, network provider DLLs |
+| T1564 | Hide Artifacts | Hidden local accounts |
+| T1574 | Hijack Execution Flow | .NET profilers, startup hooks and AppDomainManager, KnownDLLs and DLL search order, the DiagTrack trace log, DLL overrides for MSDTC, DNS server, SNMP, Search and Winsock, Group Policy extensions, LSA extensions, and more |
+
+### Linux
+
+| MITRE ID | Technique | Covers |
+|----------|-----------|--------|
+| T1053 | Scheduled Task/Job | System crontabs, per-user crontabs, periodic cron scripts |
+| T1098 | Account Manipulation | SSH authorized keys, including forced commands |
+| T1543 | Create or Modify System Process | systemd system services, including drop-ins |
 
 ## ⚙️ Detection Profiles
 
@@ -217,45 +261,43 @@ checks:
   run_keys:
     allow:
       - value_matches: "SecurityHealthSystray"
+        signer: "Microsoft"
         reason: "Built-in Windows Security tray icon"
 
   ghost_task:
     enabled: false  # Disable this check entirely
 ```
 
+Each operating system ships a built-in profile. A profile passed with `--profile` replaces it, so start from a copy of `pyrsistencesniper/windows/profile.yaml` to keep the Windows defaults.
+
+A profile that cannot be applied as written stops the scan, with a message naming the place. That covers a missing file, an unknown key, a rule field that is not text, an `enabled` that is not `true` or `false`, and an invalid regular expression.
+
 ### Rule fields
 
 All fields are optional. Comparisons are case-insensitive.
 
-`path_matches`, `value_matches`, `hash` and `not_lolbin` are **hard** conditions: every one
-present must match or the rule does not apply at all. `signer` is a **soft** condition. A rule
-whose hard conditions all match but whose `signer` does not still matches partially, which
-lowers the finding to `LOW` rather than clearing it to `INFO`. Offline, a binary the
-collection never captured has no signer to compare, and it must not lose its allowlist match
-entirely.
-
 | Field | Match Type | Description |
 |-------|-----------|-------------|
 | `signer` | substring | Authenticode signer name |
-| `path_matches` | regex | Registry key or file path (case-insensitive) |
-| `value_matches` | regex | Registry value or command line (case-insensitive) |
+| `path_matches` | regex | Registry key or file path |
+| `value_matches` | regex | Registry value or command line |
 | `hash` | exact | SHA-256 hash of the referenced file |
-| `not_lolbin` | boolean | Only match if the entry does **not** execute via a LOLBin. Evaluated on the resolved payload *and* its launcher, so it rejects `rundll32.exe <payload>` as well as a bare `rundll32.exe`. The shipped profile no longer uses it: on a legitimate default that happens to be a LOLBin (`msedge.exe`, `wab.exe`) it silently prevents the rule from ever matching. |
-| `reason` | n/a | Human-readable justification (shown in verbose output) |
+| `reason` | n/a | Human-readable justification. It documents the rule and is not shown in any output |
+
+`path_matches`, `value_matches` and `hash` are **hard** conditions: every one present must match for the rule to apply. `signer` is a **soft** condition. When the hard conditions match and the `signer` does not, the rule matches partially and the finding is rated `LOW`. A full match rates it `INFO`. A rule with only a `signer` applies when the signer matches. The partial match exists because a binary the collection never captured has no signer to compare.
 
 ### Rule evaluation
 
-Rules come from three layers, all evaluated together:
+Rules come from two layers, evaluated together:
 
 | Layer | Source | Scope |
 |-------|--------|-------|
-| **Plugin built-in** | Hardcoded in each check's definition | That check only |
 | **Profile global** | Top-level `allow`/`block` in the YAML | All checks |
 | **Profile per-check** | `checks.<id>.allow`/`block` in the YAML | That check only |
 
-Per-check profile rules **add to** global rules, they don't replace them. A check with one per-check allow rule and two global allow rules has three allow rules total.
+Per-check profile rules **add to** global rules. A check with one per-check allow rule and two global allow rules has three allow rules total.
 
-**Block rules win.** The pipeline evaluates block rules first. If any block rule from any layer matches, the finding is `HIGH` and allow rules are not considered. Allow rules only affect findings that no block rule matched.
+**Block rules win.** The pipeline evaluates block rules first. If any block rule from any layer matches in full, the finding is `HIGH` and allow rules are not considered. Allow rules only affect findings that no block rule matched.
 
 ## 🛠️ Development
 
@@ -266,7 +308,7 @@ poetry install                    # Install with dev dependencies
 poetry run pytest                 # Run tests
 poetry run ruff check             # Lint
 poetry run ruff format            # Format
-poetry run mypy --strict          # Type check
+poetry run mypy pyrsistencesniper # Type check
 make all                          # All of the above
 make cov                          # Tests with coverage report
 ```
@@ -276,49 +318,56 @@ make cov                          # Tests with coverage report
 ```
 pyrsistencesniper/
   cli.py              # Entry point and argument parsing
-  config/             # Default detection profile
-  core/               # Domain models, offline artifact I/O, path normalization,
-                      #   metadata resolution, SAM and shell link parsing,
-                      #   detection profiles, logging
-  data/               # Bundled data files (LOLBin list)
-  detection/          # Pipeline orchestration and the declarative check engine
-  output/             # Console, CSV, HTML, XLSX renderers
-  plugins/            # Detection plugins, grouped by MITRE ATT&CK technique
+  core/               # Knows no operating system: domain models, platform contract,
+                      #   detection profiles, scan ledger, timeline selection, logging
+  windows/            # Registry and its declarative engine, contained path lookup,
+                      #   signer verification, SAM, Office and shell link parsing,
+                      #   $MFT and event log evidence, built-in profile
+  posix/              # Shared by Unix-like systems: image tree with symlink
+                      #   resolution, bodyfile, account, shell, cron and SSH key parsers
+  linux/              # Accounts, systemd units, resolution, bodyfile evidence,
+                      #   built-in profile
+  detection/          # Pipeline orchestration and operating system detection
+  output/             # Row shaping and the console, CSV, HTML, XLSX writers
+  plugins/            # Detection plugins
     __init__.py       # Plugin discovery and registration
     base.py           # PersistencePlugin base class
-    T1547/            # Boot/logon autostart execution
-    T1546/            # Event-triggered execution
-    T1574/            # Hijack execution flow
-    T1543/            # Services
-    ...
-  timeline/           # Last-change evidence: $MFT parser, event log correlation
+    windows/          # WindowsPlugin base class, checks grouped by technique
+    linux/            # LinuxPlugin base class, checks grouped by technique
   ui/                 # CLI presentation: banner, progress display
 ```
 
 ### Adding a plugin
 
-Plugins live in `pyrsistencesniper/plugins/`, organized by technique ID. Most checks are fully declarative:
+Plugins live in `pyrsistencesniper/plugins/<system>/`, organized by technique ID. Most checks are fully declarative:
 
 ```python
-from pyrsistencesniper.core.models import CheckDefinition, HiveScope, RegistryTarget
+"""Detect user logon script persistence via UserInitMprLogonScript (T1037.001)."""
+
+from __future__ import annotations
+
+from pyrsistencesniper.core.models import CheckDefinition
 from pyrsistencesniper.plugins import register_plugin
-from pyrsistencesniper.plugins.base import PersistencePlugin
+from pyrsistencesniper.plugins.windows.base import WindowsPlugin
+from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
 
 @register_plugin
-class LogonScripts(PersistencePlugin):
+class LogonScripts(WindowsPlugin):
+    """Reports the UserInitMprLogonScript value of each user's Environment key."""
+
     definition = CheckDefinition(
         id="logon_scripts",
         technique="Logon Scripts (UserInitMprLogonScript)",
         mitre_id="T1037.001",
         description=(
-            "UserInitMprLogonScript runs a script at user logon "
-            "before the desktop loads."
+            "UserInitMprLogonScript in a user's Environment key runs a "
+            "script at logon, before the desktop loads, in that user's own "
+            "context."
         ),
-        references=("https://attack.mitre.org/techniques/T1037/001/",),
         targets=(
             RegistryTarget(
-                path=r"Environment",
+                path="Environment",
                 values="UserInitMprLogonScript",
                 scope=HiveScope.HKU,
             ),
@@ -326,26 +375,27 @@ class LogonScripts(PersistencePlugin):
     )
 ```
 
-The base class handles registry scanning, value extraction, and finding creation. For custom logic (filesystem walking, cross-referencing multiple hives), override `run()` and return a `list[Finding]`. The plugin gets `self.context`, `self.registry` and `self.filesystem`. High-level registry operations live on the context: `load_subtree`, `open_hive_by_name`, `iter_user_hives`, `iter_usrclass_hives`, `resolve_clsid_default` and `resolve_clsid_inproc`.
+The base class reads the declared targets and builds the findings. A `RegistryTarget` can select one value, several, or all of them (`values`), read each direct subkey (`recurse`), add the 32-bit view (`include_wow64`), read RunOnceEx style section subkeys (`sections`), or report value names where the names are the entries (`report_names`). For custom logic (filesystem walking, cross-referencing several hives), override `run()` and return a `list[Finding]`. The plugin gets `self.context` (`machine_key`, `control_set_key`, `services`, `class_roots`, `iter_user_hives`, `inproc_server`), `self.registry` (`open_key`, `default_value`) and `self.filesystem`, whose `resolve()` maps a Windows path into the image and returns `None` for one that leaves it, and whose `files()` and `directories()` list a folder without following links. Anything a check could not read is recorded with `record_artifact_failure`, so it shows up in the report.
 
-Pass `time_evidence` to `_make_finding` to tell the timeline stage what dates a finding: a `FileWriteTime` for the artifact's `$MFT` record, an `EventLogTime` to correlate against a log channel, or both.
+A Linux check has the same shape: derive from `LinuxPlugin` and declare a `FileTarget` from `pyrsistencesniper.linux.engine`, where every file found in the listed paths is one finding. The plugin gets `self.context` (accounts and their home directories) and `self.filesystem`, which resolves symbolic links inside the image.
+
+When a finding's value is not the command line the entry runs, pass `command` to `make_finding` (an empty string when nothing is executed) or `resolve_target` for the file to inspect, so the resolution columns describe the right file. Pass `time_evidence` to tell the timeline stage what dates a finding: a `FileWriteTime` for the artifact's `$MFT` record or bodyfile entry, an `EventLogTime` to correlate against a Windows log channel, or both.
 
 ## 🗺️ Roadmap
 
-PyrsistenceSniper today is an offline Windows registry and filesystem hunter. These are the directions being considered, roughly in the order they are likely to land.
+PyrsistenceSniper is an offline hunter for Windows and Linux. These are the directions being considered, roughly in the order they are likely to land.
 
 | Area | What it would add | Notes |
 |------|-------------------|-------|
-| **Live mode** | Scan the running host directly instead of a mounted image | The engine is deliberately offline-only today: every read goes through `pyregf` against hive files. Live mode means a second registry backend behind the same `AnalysisContext` API, plus the privilege and locked-hive handling that comes with it. |
-| **Linux persistence** | systemd units and timers, cron, shell profiles, PAM, `LD_PRELOAD`, udev rules | A separate artifact model and check family. The pipeline, profile and output layers are OS-agnostic already; the access layer is not. |
-| **macOS persistence** | Launch agents and daemons, login items, `emond`, configuration profiles, TCC abuse | Same shape as the Linux work, sharing whatever cross-platform artifact model that establishes. |
-| **Entra ID** | Tenant-side persistence: app registrations and consent grants, federation trust changes, long-lived refresh tokens, role assignments | Identity persistence rather than host persistence. Would read exported tenant data rather than a disk image, so it is the furthest from the current architecture. |
+| **Live mode** | Scan the running host directly | The engine is offline-only today: every read goes through `pyregf` against hive files. Live mode means a second registry backend behind the same `WindowsContext` API, plus the privilege and locked-hive handling that comes with it. |
+| **macOS persistence** | Launch agents and daemons, login items, `emond`, configuration profiles, TCC abuse | Same shape as the Linux work, reusing the `posix/` layer Linux already stands on. |
+| **Entra ID** | Tenant-side persistence: app registrations and consent grants, federation trust changes, long-lived refresh tokens, role assignments | Identity persistence in the tenant. Would read exported tenant data, so it is the furthest from the current architecture. |
 
 ## 📖 Background
 
 [PersistenceSniper](https://github.com/last-byte/PersistenceSniper) by Federico Lagrasta and [Autoruns](https://learn.microsoft.com/en-us/sysinternals/downloads/autoruns) by Sysinternals are the two tools that come up every time someone talks about Windows persistence detection. Both are great. Both were direct inspiration for this project.
 
-Where we kept running into friction was the workflow. Autoruns is a Windows binary. If your analysis box runs Linux, you're out of luck. PersistenceSniper is PowerShell, which is powerful on live systems but awkward when you have twenty KAPE collections on a SIFT workstation. And when a new persistence technique drops, adding a check means working through a larger codebase rather than dropping in a single file.
+Where we kept running into friction was the workflow. Autoruns is a Windows binary. If your analysis box runs Linux, you're out of luck. PersistenceSniper is PowerShell, which is powerful on live systems but awkward when you have twenty KAPE collections on a SIFT workstation. And when a new persistence technique drops, adding a check means working through a larger codebase. We wanted to drop in a single file.
 
 We kept writing one-off scripts to cover the gaps, and at some point it made more sense to build something purpose-built.
 

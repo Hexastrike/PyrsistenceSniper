@@ -30,7 +30,7 @@ _BANNER = r"""
 ░ ░▒  ░ ░░ ░░   ░ ▒░ ▒ ░░▒ ░      ░ ░  ░  ░▒ ░ ▒░
 ░  ░  ░     ░   ░ ░  ▒ ░░░          ░     ░░   ░
       ░           ░  ░              ░  ░   ░[/deep_pink2]
-[dim]    Offline Windows Persistence Detection[/dim]
+[dim]    Offline Windows and Linux Persistence Detection[/dim]
 [grey50]    Version {version} | by Maurice Fielenbach (Hexastrike Cybersecurity)[/grey50]
 """
 

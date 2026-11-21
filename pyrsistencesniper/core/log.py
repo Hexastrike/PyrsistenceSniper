@@ -11,8 +11,8 @@ from __future__ import annotations
 import logging
 import sys
 
-_DEFAULT_FMT = "%(asctime)s %(levelname)-8s %(name)s - %(message)s"
-_DEFAULT_DATEFMT = "%Y-%m-%d %H:%M:%S"
+_FORMAT = "%(asctime)s %(levelname)-8s %(name)s - %(message)s"
+_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
 class _CurrentStderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
@@ -30,10 +30,7 @@ class _CurrentStderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
         super().emit(record)
 
 
-def setup_logging(
-    level: int = logging.WARNING,
-    fmt: str | None = None,
-) -> None:
+def setup_logging(level: int = logging.WARNING) -> None:
     """Configure a stderr handler on the pyrsistencesniper logger."""
     logger = logging.getLogger("pyrsistencesniper")
     logger.setLevel(level)
@@ -42,7 +39,5 @@ def setup_logging(
         logger.removeHandler(handler)
 
     handler = _CurrentStderrHandler()
-    handler.setFormatter(
-        logging.Formatter(fmt or _DEFAULT_FMT, datefmt=_DEFAULT_DATEFMT)
-    )
+    handler.setFormatter(logging.Formatter(_FORMAT, datefmt=_DATE_FORMAT))
     logger.addHandler(handler)

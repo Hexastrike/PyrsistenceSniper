@@ -1,4 +1,4 @@
-"""Tests for the console, CSV, HTML and XLSX report writers."""
+"""Tests for the console, CSV, HTML and XLSX writers and the render entry point."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -13,21 +14,37 @@ import pytest
 from openpyxl import Workbook, load_workbook
 from pyrsistencesniper.core.models import (
     AccessLevel,
+    ChangeEvidence,
     CheckFailure,
     Finding,
-    HiveRecord,
-    HiveStatus,
     ScanReport,
+    SourceRecord,
+    SourceStatus,
 )
-from pyrsistencesniper.output.base import label_for, sanitize_cell
-from pyrsistencesniper.output.console_output import ConsoleOutput
-from pyrsistencesniper.output.csv_output import CsvOutput
-from pyrsistencesniper.output.html_output import HtmlOutput
-from pyrsistencesniper.output.xlsx_output import XlsxOutput
+from pyrsistencesniper.output import (
+    console_output,
+    csv_output,
+    html_output,
+    render,
+    requires_file,
+    xlsx_output,
+)
+from pyrsistencesniper.output.rows import COLUMNS
+
+_BANG_RULE = "!" * 60
+_GROUP_RULE = "=" * 60
+
+_FAILED_CHECK = CheckFailure(check_id="run_keys", error="OSError: bad cell")
+_LOST_SOURCE = SourceRecord(
+    name="SYSTEM", status=SourceStatus.OPEN_FAILED, error="OSError: bad hive"
+)
+_READ_SOURCE = SourceRecord(name="SOFTWARE", status=SourceStatus.OPENED)
 
 
-def _make_result(path: str = "HKLM\\Run", value: str = "test.exe") -> Finding:
-    """Build one finding with every core field set."""
+def _finding(
+    path: str = "HKLM\\Run", value: str = "test.exe", **fields: Any
+) -> Finding:
+    """Build one finding with every always-shown field set."""
     return Finding(
         path=path,
         value=value,
@@ -37,421 +54,645 @@ def _make_result(path: str = "HKLM\\Run", value: str = "test.exe") -> Finding:
         access_gained=AccessLevel.SYSTEM,
         hostname="HOST",
         check_id="test_check",
+        **fields,
     )
 
 
-def _dated_finding() -> Finding:
-    """Build a finding the timeline stage already dated from the $MFT."""
-    return Finding(
-        path="HKLM\\Run",
-        value="test.exe",
-        check_id="test_check",
+def _report(*findings: Finding, **fields: Any) -> ScanReport:
+    """Build a report over the given findings and scan gaps."""
+    return ScanReport(findings=findings, **fields)
+
+
+def _console(report: ScanReport) -> str:
+    """Write the console report and return the text an analyst reads."""
+    out = io.StringIO()
+    console_output.write(report, out)
+    return out.getvalue()
+
+
+def _csv_rows(report: ScanReport) -> list[dict[str, str]]:
+    """Write the CSV report and return its data rows keyed by column heading."""
+    out = io.StringIO(newline="")
+    csv_output.write(report, out)
+    return list(csv.DictReader(io.StringIO(out.getvalue(), newline="")))
+
+
+def _html(report: ScanReport) -> str:
+    """Write the HTML report and return the page text."""
+    out = io.StringIO()
+    html_output.write(report, out)
+    return out.getvalue()
+
+
+def _payload(page: str, variable: str) -> Any:
+    """Return one of the JSON payloads the script of an HTML report holds."""
+    payload = re.search(rf"^var {variable}=(.*);$", page, re.MULTILINE)
+    assert payload is not None
+    return json.loads(payload.group(1))
+
+
+def _html_data(report: ScanReport, variable: str = "DATA") -> Any:
+    """Write the HTML report and return one of its JSON payloads."""
+    return _payload(_html(report), variable)
+
+
+def _workbook(report: ScanReport) -> Workbook:
+    """Write the workbook into memory and load it back."""
+    out = io.BytesIO()
+    xlsx_output.write(report, out)
+    out.seek(0)
+    return load_workbook(out)
+
+
+def _sheet_rows(workbook: Workbook, title: str) -> list[tuple[Any, ...]]:
+    """Return every row of one sheet as plain cell values."""
+    return list(workbook[title].iter_rows(values_only=True))
+
+
+def _findings_rows(report: ScanReport) -> list[dict[str, Any]]:
+    """Write the workbook and return its findings rows keyed by column heading."""
+    header, *rows = _sheet_rows(_workbook(report), "Findings")
+    return [dict(zip(header, row, strict=True)) for row in rows]
+
+
+def test_console_with_nothing_to_report_says_so_and_no_more() -> None:
+    """A scan that read every source and found nothing gets no integrity banner."""
+    assert _console(_report(inventory=(_READ_SOURCE,))) == "No findings.\n"
+
+
+def test_console_groups_findings_by_technique_and_counts_them() -> None:
+    """Each technique heads its findings, sorted by MITRE id, with a final total."""
+    report = _report(
+        _finding(path="HKLM\\Run", value="b.exe"),
+        Finding(path="/etc/cron.d/job", value="/usr/bin/a", mitre_id="T0000.001"),
+        _finding(path="HKLM\\RunOnce", value="c.exe"),
+    )
+
+    assert _console(report) == (
+        f"\n{_GROUP_RULE}\n[T0000.001]  (1 finding(s))\n{_GROUP_RULE}\n"
+        "Path: /etc/cron.d/job\n"
+        "Value: /usr/bin/a\n"
+        "Description: \n"
+        "Access Gained: USER\n"
+        "Severity: MEDIUM\n"
+        "Check ID: \n"
+        "\n"
+        f"\n{_GROUP_RULE}\n[T0000] Test (2 finding(s))\n{_GROUP_RULE}\n"
+        "Hostname: HOST\n"
+        "Path: HKLM\\Run\n"
+        "Value: b.exe\n"
+        "Description: Test description\n"
+        "Access Gained: SYSTEM\n"
+        "Severity: MEDIUM\n"
+        "Check ID: test_check\n"
+        "\n"
+        "Hostname: HOST\n"
+        "Path: HKLM\\RunOnce\n"
+        "Value: c.exe\n"
+        "Description: Test description\n"
+        "Access Gained: SYSTEM\n"
+        "Severity: MEDIUM\n"
+        "Check ID: test_check\n"
+        "\n"
+        "Total: 3 finding(s)\n"
+    )
+
+
+def test_console_shows_what_resolution_and_the_timeline_established() -> None:
+    """Hash, signer, change time, flags and references follow the fixed fields."""
+    finding = _finding(
+        sha256="ab" * 32,
+        signer="Microsoft Windows",
         last_change="2026-07-20 12:00:00",
         change_source="$MFT",
+        change_evidence=ChangeEvidence.RESOLVED,
+        is_lolbin=True,
+        exists=False,
+        references=("https://attack.mitre.org/techniques/T0000/",),
     )
 
-
-def _hive(name: str, status: HiveStatus, **kwargs: object) -> HiveRecord:
-    """Build a hive record for the scan-integrity assertions."""
-    return HiveRecord(name=name, status=status, **kwargs)  # type: ignore[arg-type]
-
-
-def _html(results: list[Any], **kwargs: Any) -> str:
-    """Render the HTML report and return the artifact text."""
-    out = io.StringIO()
-    HtmlOutput()._write(ScanReport(results, **kwargs), out)
-    return out.getvalue()
-
-
-def _html_rows(results: list[Any], **kwargs: Any) -> list[dict[str, Any]]:
-    """Render the HTML report and return the rows its table is built from."""
-    payload = re.search(
-        r"var DATA=(.*?);\s*var FIELDS=", _html(results, **kwargs), re.DOTALL
-    )
-    assert payload is not None
-    rows: list[dict[str, Any]] = json.loads(payload.group(1))
-    return rows
-
-
-def _csv(results: list[Any], **kwargs: Any) -> str:
-    """Render the CSV report and return the artifact text."""
-    out = io.StringIO()
-    CsvOutput()._write(ScanReport(results, **kwargs), out)
-    return out.getvalue()
-
-
-def _console(results: list[Any], **kwargs: Any) -> str:
-    """Render the console report and return the text an analyst reads."""
-    out = io.StringIO()
-    ConsoleOutput()._write(ScanReport(results, **kwargs), out)
-    return out.getvalue()
-
-
-def _workbook(results: list[Any], output: Any = None, **kwargs: Any) -> Workbook:
-    """Render the workbook and load it back; the default target is held in memory."""
-    target = io.BytesIO() if output is None else output
-    XlsxOutput().render(ScanReport(results, **kwargs), output=target)
-    if isinstance(target, io.BytesIO):
-        target.seek(0)
-    return load_workbook(target)
-
-
-def _headers(sheet: Any) -> list[str]:
-    """Return the header labels of a rendered sheet."""
-    return [cell.value for cell in sheet[1]]
-
-
-def _cell_under(sheet: Any, label: str) -> Any:
-    """Return the first data cell of the column carrying the given header label."""
-    return sheet.cell(row=2, column=_headers(sheet).index(label) + 1)
+    assert _console(_report(finding)).splitlines()[11:] == [
+        f"SHA256: {'ab' * 32}",
+        "Signer: Microsoft Windows",
+        "Last Change: 2026-07-20 12:00:00 ($MFT)",
+        "Flags: LOLBin, NOT_FOUND",
+        "References: https://attack.mitre.org/techniques/T0000/",
+        "",
+        "Total: 1 finding(s)",
+    ]
 
 
 @pytest.mark.parametrize(
-    ("raw", "expected"),
+    ("evidence", "line"),
     [
-        ("=CMD()", "'=CMD()"),
-        ("+1+2", "'+1+2"),
-        ("-1-2", "'-1-2"),
-        ("@SUM(A1)", "'@SUM(A1)"),
-        ("\t=CMD()", "'\t=CMD()"),
-        ("\r=CMD()", "'\r=CMD()"),
-        ("\n=CMD()", "'\n=CMD()"),
-        (" =CMD()", "' =CMD()"),
-        ("explorer.exe", "explorer.exe"),
-        ("", ""),
-        (42, "42"),
+        (ChangeEvidence.NOT_RUN, []),
+        (ChangeEvidence.NO_MATCH, ["Change Evidence: NO_MATCH"]),
+        (ChangeEvidence.NO_ARTIFACT, ["Change Evidence: NO_ARTIFACT"]),
     ],
 )
-def test_sanitize_cell_formula_prefixes(raw: object, expected: str) -> None:
-    """Every formula-trigger prefix is quoted; ordinary values pass through."""
-    assert sanitize_cell(raw) == expected
+def test_console_says_why_an_undated_finding_is_undated(
+    evidence: ChangeEvidence, line: list[str]
+) -> None:
+    """Without a change time the reason is shown, unless the timeline never ran."""
+    lines = _console(_report(_finding(change_evidence=evidence))).splitlines()
+
+    assert lines[11:-2] == line
 
 
-def test_sanitize_cell_replaces_illegal_control_characters() -> None:
-    """Control characters rejected by the spreadsheet formats are replaced."""
-    assert "\x01" not in sanitize_cell("C:\\evil\x01.exe")
-
-
-def test_label_for_core_field() -> None:
-    """Core fields keep their Finding.FIELDS labels."""
-    assert label_for("mitre_id") == "MITRE ID"
-
-
-def test_label_for_unknown_field_passthrough() -> None:
-    """Unknown fields fall back to the raw name."""
-    assert label_for("custom_column") == "custom_column"
-
-
-def test_html_autoescaping_value() -> None:
-    """A <script> tag in value must be encoded as \\u003c in JSON payload."""
-    html = _html([_make_result(value="<script>alert(1)</script>")])
-    assert "<script>alert(1)</script>" not in html
-    assert "\\u003cscript" in html
-
-
-def test_html_autoescaping_path() -> None:
-    """An XSS payload in path must be encoded as \\u003c in JSON payload."""
-    html = _html([_make_result(path='HKLM\\<img src=x onerror="alert(1)">')])
-    assert "<img src=x" not in html
-    assert "\\u003cimg" in html
-
-
-def test_csv_output_sanitizes_all_fields() -> None:
-    """A formula trigger from the registry is quoted before a spreadsheet runs it."""
-    assert "'=HYPERLINK()" in _csv([_make_result(value="=HYPERLINK()")])
-
-
-def test_xlsx_produces_valid_workbook() -> None:
-    """The workbook opens with labelled columns, so a value is read under its header."""
-    sheet = _workbook([_make_result(value="malware.exe")]).active
-    assert "Path" in _headers(sheet)
-    assert _cell_under(sheet, "Value").value == "malware.exe"
-
-
-def test_xlsx_raises_without_output() -> None:
-    """A workbook has no console form, so a missing target fails loudly not silently."""
-    with pytest.raises(ValueError, match="requires a file path"):
-        XlsxOutput().render(ScanReport([_make_result()]))
-
-
-def test_xlsx_neutralizes_formula_injection() -> None:
-    """A value starting with = is quoted so the workbook holds no live formula."""
-    sheet = _workbook([_make_result(value="=cmd|'/c calc.exe'!A0")]).active
-    cell = _cell_under(sheet, "Value")
-    assert cell.data_type != "f"
-    assert str(cell.value).startswith("'=")
-
-
-def test_xlsx_survives_illegal_control_character() -> None:
-    """A control character in a value still yields a readable workbook."""
-    sheet = _workbook([_make_result(value="C:\\evil\x01payload.exe")]).active
-    assert "\x01" not in str(_cell_under(sheet, "Value").value)
-
-
-def test_xlsx_empty_results() -> None:
-    """A scan that found nothing still yields a readable workbook, not an empty file."""
-    sheet = _workbook([]).active
-    assert sheet.cell(row=1, column=1).value == "Path"
-    assert sheet.cell(row=2, column=1).value is None
-
-
-def test_html_renders_change_candidates() -> None:
-    """Change candidates ride in the DATA payload as _change_candidates."""
-    finding = Finding(
-        path="HKLM\\Run",
-        value="test.exe",
-        check_id="test_check",
-        change_candidates=("2026-07-20 12:00:00 - event log - x",),
-    )
-    assert "2026-07-20 12:00:00 - event log - x" in _html([finding])
-
-
-def test_html_includes_column_help() -> None:
-    """The report embeds COLUMN_HELP carrying the Last Change guidance text."""
-    finding = Finding(path="HKLM\\Run", value="test.exe", check_id="test_check")
-    html = _html([finding])
-    assert "COLUMN_HELP" in html
-    assert "survives collection" in html
-
-
-def test_html_renders_change_columns() -> None:
-    """last_change and change_source populate the row payload."""
-    html = _html([_dated_finding()])
-    assert "2026-07-20 12:00:00" in html
-    assert "$MFT" in html
-
-
-def test_csv_includes_change_columns() -> None:
-    """CSV header and rows carry the two timeline columns."""
-    csv_text = _csv([_dated_finding()])
-    assert "Last Change" in csv_text
-    assert "Change Source" in csv_text
-    assert "2026-07-20 12:00:00" in csv_text
-
-
-def test_xlsx_includes_change_columns() -> None:
-    """XLSX header carries the Last Change and Change Source columns with values."""
-    sheet = _workbook([_dated_finding()]).active
-    assert "Change Source" in _headers(sheet)
-    assert _cell_under(sheet, "Last Change").value == "2026-07-20 12:00:00"
-
-
-def test_console_reports_an_unreadable_hive() -> None:
-    """An empty console report says which hive was never read."""
-    text = _console(
-        [],
-        inventory=(_hive("SYSTEM", HiveStatus.OPEN_FAILED, error="OSError: bad hive"),),
+def test_console_reports_the_sources_that_were_not_read() -> None:
+    """An empty console report says which sources were never read, and why."""
+    absent = SourceRecord(
+        name="SOFTWARE", status=SourceStatus.NOT_COLLECTED, essential=True
     )
 
-    assert "SCAN INCOMPLETE" in text
-    assert "SYSTEM" in text
-    assert "OSError: bad hive" in text
-    assert "No findings." in text
-
-
-def test_console_stays_quiet_when_every_hive_was_read() -> None:
-    """A clean scan gets no integrity banner."""
-    assert "SCAN INCOMPLETE" not in _console(
-        [], inventory=(_hive("SOFTWARE", HiveStatus.OPENED),)
+    assert _console(_report(inventory=(_LOST_SOURCE, _READ_SOURCE, absent))) == (
+        f"\n{_BANG_RULE}\n"
+        "SCAN INCOMPLETE: 2 source(s) were not read\n"
+        f"{_BANG_RULE}\n"
+        "SYSTEM: OPEN_FAILED\n"
+        "  OSError: bad hive\n"
+        "SOFTWARE: NOT_COLLECTED\n"
+        "Checks reading these sources produced nothing, "
+        "so their findings are missing.\n"
+        "No findings.\n"
     )
 
 
-def test_console_reports_a_failed_check() -> None:
-    """An empty console report names the check that failed, not just an empty result."""
-    text = _console(
-        [], failures=(CheckFailure(check_id="run_keys", error="OSError: bad cell"),)
+def test_console_reports_failed_checks_and_lost_artifacts() -> None:
+    """An empty console report names each check and artifact that failed."""
+    task = r"C:\Windows\System32\Tasks\Evil"
+    failures = (
+        _FAILED_CHECK,
+        CheckFailure(check_id="ghost_task", artifact=task, error="ParseError: bad"),
     )
 
-    assert "SCAN INCOMPLETE" in text
-    assert "run_keys" in text
-    assert "OSError: bad cell" in text
-
-
-def test_console_stays_quiet_when_every_check_ran() -> None:
-    """A scan where nothing failed gets no failed-check banner."""
-    assert "did not run" not in _console([], failures=())
-
-
-def test_html_carries_a_failed_check_as_an_error_row() -> None:
-    """A failed check is a row of the table, so the report is not read as clean."""
-    rows = _html_rows(
-        [Finding(path="p", value="v")],
-        failures=(CheckFailure(check_id="com_hijack", error="OSError: bad cell"),),
+    assert _console(_report(failures=failures)) == (
+        f"\n{_BANG_RULE}\n"
+        "SCAN INCOMPLETE: 2 check(s) or artifact(s) produced nothing\n"
+        f"{_BANG_RULE}\n"
+        "run_keys: OSError: bad cell\n"
+        f"ghost_task artifact {task}: ParseError: bad\n"
+        "These produced nothing because they failed, so their findings are missing.\n"
+        "No findings.\n"
     )
 
-    assert rows[0]["severity"] == "ERROR"
-    assert rows[0]["check_id"] == "com_hijack"
-    assert rows[0]["value"] == "OSError: bad cell"
 
+def test_csv_always_writes_its_header_row() -> None:
+    """A parser meets the same columns whether or not the scan found anything."""
+    out = io.StringIO(newline="")
 
-def test_xlsx_carries_a_failed_check_as_an_error_row() -> None:
-    """The findings sheet leads with the check that produced nothing."""
-    sheet = _workbook(
-        [Finding(path="p", value="v")],
-        failures=(CheckFailure(check_id="ghost_task", error="ValueError: boom"),),
-    ).active
+    csv_output.write(_report(inventory=(_READ_SOURCE,)), out)
 
-    assert _cell_under(sheet, "Severity").value == "ERROR"
-    assert _cell_under(sheet, "Check ID").value == "ghost_task"
-    assert _cell_under(sheet, "Value").value == "ValueError: boom"
-
-
-def test_xlsx_writes_a_failed_check_sheet(tmp_path: Path) -> None:
-    """The workbook carries a sheet naming every check that produced nothing."""
-    workbook = _workbook(
-        [Finding(path="p", value="v")],
-        tmp_path / "report.xlsx",
-        failures=(CheckFailure(check_id="ghost_task", error="ValueError: boom"),),
+    assert out.getvalue() == (
+        "Path,Value,Technique,MITRE ID,Description,Access Gained,Severity,"
+        "Last Change,Change Source,Change Evidence,LOLBin,Launcher,Exists,SHA256,"
+        "Builtin,OS Directory,Signer,Hostname,Check ID,References,Triage Notes\r\n"
     )
 
-    assert "Failed Checks" in workbook.sheetnames
-    rows = list(workbook["Failed Checks"].iter_rows(values_only=True))
-    assert rows[1] == ("ghost_task", "ValueError: boom")
 
-
-def test_html_carries_an_unreadable_hive_as_an_error_row() -> None:
-    """The hive that was never read travels with the report, as a row of its table."""
-    rows = _html_rows(
-        [Finding(path="p", value="v")],
-        inventory=(_hive("SYSTEM", HiveStatus.OPEN_FAILED, error="OSError: bad hive"),),
+def test_csv_writes_a_finding_under_its_headings() -> None:
+    """Each cell lands under the heading of its field, unresolved ones empty."""
+    finding = _finding(
+        last_change="2026-07-20 12:00:00", change_source="$MFT", exists=False
     )
 
-    assert rows[0]["severity"] == "ERROR"
-    assert rows[0]["path"] == "SYSTEM"
-    assert rows[0]["value"] == "OPEN_FAILED: OSError: bad hive"
+    (row,) = _csv_rows(_report(finding))
+
+    assert row == {
+        **dict.fromkeys(COLUMNS.values(), ""),
+        "Path": "HKLM\\Run",
+        "Value": "test.exe",
+        "Technique": "Test",
+        "MITRE ID": "T0000",
+        "Description": "Test description",
+        "Access Gained": "SYSTEM",
+        "Severity": "MEDIUM",
+        "Last Change": "2026-07-20 12:00:00",
+        "Change Source": "$MFT",
+        "Change Evidence": "NOT_RUN",
+        "Exists": "False",
+        "Hostname": "HOST",
+        "Check ID": "test_check",
+    }
 
 
-def test_html_holds_only_findings_when_every_hive_was_read() -> None:
+def test_csv_carries_a_gap_as_an_error_row_ahead_of_the_findings() -> None:
+    """A gap rides in the findings' own columns, so a parser meets one table shape."""
+    gap, finding = _csv_rows(
+        _report(_finding(), inventory=(_LOST_SOURCE,), hostname="HOST")
+    )
+
+    assert (gap["Severity"], gap["Path"], gap["Value"], gap["Hostname"]) == (
+        "ERROR",
+        "SYSTEM",
+        "OPEN_FAILED: OSError: bad hive",
+        "HOST",
+    )
+    assert finding["Severity"] == "MEDIUM"
+
+
+def test_csv_reports_a_gap_even_without_findings() -> None:
+    """A scan that found nothing because a check failed reports the failure."""
+    (gap,) = _csv_rows(_report(failures=(_FAILED_CHECK,)))
+
+    assert (gap["Severity"], gap["Check ID"], gap["Value"]) == (
+        "ERROR",
+        "run_keys",
+        "OSError: bad cell",
+    )
+
+
+def test_csv_quotes_a_formula_trigger_in_findings_and_in_gaps() -> None:
+    """An attacker names values and artifacts alike, so both are sanitized."""
+    failure = CheckFailure(check_id="run_keys", artifact="=HYPERLINK()", error="boom")
+
+    gap, finding = _csv_rows(_report(_finding(value="=CMD()"), failures=(failure,)))
+
+    assert (gap["Path"], finding["Value"]) == ("'=HYPERLINK()", "'=CMD()")
+
+
+@pytest.mark.parametrize(
+    ("field", "payload", "escaped"),
+    [
+        ("value", "<script>alert(1)</script>", "\\u003cscript\\u003e"),
+        ("path", 'HKLM\\<img src=x onerror="alert(1)">', "\\u003cimg src=x"),
+    ],
+)
+def test_html_escapes_markup_an_attacker_put_into_a_finding(
+    field: str, payload: str, escaped: str
+) -> None:
+    """Registry data reaches the page as data; the browser never parses it as tags."""
+    report = _report(_finding(**{field: payload}))
+
+    html = _html(report)
+
+    assert payload not in html
+    assert escaped in html
+    assert _html_data(report)[0][field] == payload
+
+
+def test_html_carries_every_column_with_its_heading() -> None:
+    """The table is built from the column list, so a new field needs no markup."""
+    report = _report(_finding())
+
+    assert _html_data(report, "FIELDS") == list(COLUMNS)
+    assert _html_data(report, "LABELS") == COLUMNS
+
+
+def test_html_ships_the_per_column_filter_controls() -> None:
+    """Each header gets a filter button and active filters show as chips."""
+    # Asserted on the page text because this machinery only runs in a browser.
+    html = _html(_report(_finding()))
+
+    assert 'filterBtn.className="col-filter-btn"' in html
+    assert '<div class="filter-chips" id="filter-chips"></div>' in html
+
+
+def test_html_carries_the_candidates_the_timeline_considered() -> None:
+    """The detail pane needs every candidate, which no report column holds."""
+    candidates = ("2026-07-20 12:00:00 - event log - x", "2026-07-19 08:00:00 - $MFT")
+    report = _report(
+        _finding(
+            last_change="2026-07-20 12:00:00",
+            change_source="event log",
+            change_candidates=candidates,
+        )
+    )
+
+    (row,) = _html_data(report)
+
+    assert row["_change_candidates"] == list(candidates)
+    assert (row["last_change"], row["change_source"]) == (
+        "2026-07-20 12:00:00",
+        "event log",
+    )
+
+
+def test_html_explains_the_change_columns_for_the_scanned_system() -> None:
+    """The help texts name how this system is dated and which artifact dates it."""
+    report = _report(
+        _finding(),
+        change_basis="Set only from the bodyfile.",
+        change_artifacts="bodyfile",
+    )
+
+    column_help = _html_data(report, "COLUMN_HELP")
+
+    assert column_help["last_change"] == (
+        "Approximate, in UTC. Set only from the bodyfile. An empty cell does not "
+        "mean nothing changed; the Change Evidence column says which kind of "
+        "empty it is."
+    )
+    assert (
+        "declared but the bodyfile it needs was not" in column_help["change_evidence"]
+    )
+
+
+def test_html_help_names_no_artifact_when_the_report_states_none() -> None:
+    """A report that states no artifact has the help text fall back to "artifact"."""
+    column_help = _html_data(_report(_finding()), "COLUMN_HELP")
+
+    assert (
+        "declared but the artifact it needs was not" in column_help["change_evidence"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("gaps", "path", "check_id", "value"),
+    [
+        pytest.param(
+            {"failures": (_FAILED_CHECK,)},
+            "",
+            "run_keys",
+            "OSError: bad cell",
+            id="failed check",
+        ),
+        pytest.param(
+            {"inventory": (_LOST_SOURCE,)},
+            "SYSTEM",
+            "",
+            "OPEN_FAILED: OSError: bad hive",
+            id="source that was not read",
+        ),
+        pytest.param(
+            {
+                "inventory": (
+                    SourceRecord(
+                        name="SOFTWARE",
+                        status=SourceStatus.OPENED,
+                        caveat="Uncommitted transactions",
+                    ),
+                )
+            },
+            "SOFTWARE",
+            "",
+            "Uncommitted transactions",
+            id="source read with a caveat",
+        ),
+    ],
+)
+def test_html_carries_a_gap_as_an_error_row_ahead_of_the_findings(
+    gaps: dict[str, Any], path: str, check_id: str, value: str
+) -> None:
+    """A gap is an ERROR row of the table, ahead of the findings."""
+    gap, finding = _html_data(_report(_finding(), **gaps))
+
+    assert (gap["severity"], gap["path"], gap["check_id"], gap["value"]) == (
+        "ERROR",
+        path,
+        check_id,
+        value,
+    )
+    assert finding["severity"] == "MEDIUM"
+
+
+def test_html_holds_only_findings_when_every_source_was_read() -> None:
     """A clean report carries its findings and no row about the scan itself."""
-    rows = _html_rows(
-        [Finding(path="p", value="v")],
-        inventory=(_hive("SOFTWARE", HiveStatus.OPENED),),
-    )
+    rows = _html_data(_report(_finding(), inventory=(_READ_SOURCE,)))
 
     assert [row["severity"] for row in rows] == ["MEDIUM"]
-
-
-def test_html_carries_a_dirty_hive_as_an_error_row() -> None:
-    """A hive that was read but is dirty is named in the table, with its caveat."""
-    rows = _html_rows(
-        [Finding(path="p", value="v")],
-        inventory=(_hive("SOFTWARE", HiveStatus.OPENED, dirty=True),),
-    )
-
-    assert rows[0]["severity"] == "ERROR"
-    assert rows[0]["path"] == "SOFTWARE"
-    assert rows[0]["value"] == "Uncommitted transactions"
 
 
 def test_html_reports_gaps_in_the_table_and_nowhere_else() -> None:
     """No error text is printed above the table; the rows are the only channel."""
     html = _html(
-        [Finding(path="p", value="v")],
-        inventory=(_hive("SYSTEM", HiveStatus.OPEN_FAILED, error="OSError: bad hive"),),
-        failures=(CheckFailure(check_id="com_hijack", error="OSError: bad cell"),),
+        _report(_finding(), inventory=(_LOST_SOURCE,), failures=(_FAILED_CHECK,))
     )
 
-    assert "scan-integrity" not in html
-    assert "Scan incomplete" not in html
     assert html.count("OSError: bad hive") == 1
     assert html.count("OSError: bad cell") == 1
 
 
 def test_html_counts_gaps_apart_from_findings() -> None:
     """Total counts findings only, so an error row cannot inflate what was found."""
-    html = _html(
-        [Finding(path="p", value="v")],
-        failures=(CheckFailure(check_id="run_keys", error="OSError: bad cell"),),
+    html = _html(_report(_finding(), _finding(), failures=(_FAILED_CHECK,)))
+
+    cards = re.findall(
+        r'<div class="stat-value">(\d+)</div><div class="stat-label">(\w+)</div>', html
     )
-
-    assert '<div class="stat-value">1</div><div class="stat-label">Total</div>' in html
-    assert '<div class="stat-value">1</div><div class="stat-label">Errors</div>' in html
-
-
-def test_html_filters_every_column_rather_than_a_fixed_four() -> None:
-    """Filtering is per column, so a new field is filterable without a code change."""
-    # Asserted at string level because the machinery only runs in a browser; the
-    # names checked absent are the hardcoded severity, technique, MITRE ID and
-    # access-level controls this replaced.
-    html = _html([Finding(path="HKLM\\Run", value="a.exe")])
-
-    assert "col-filter-btn" in html
-    assert "openFilterMenu" in html
-    assert "columnFilters" in html
-    for removed in ("btn-filter-severity", "btn-filter-technique"):
-        assert removed not in html
-    for removed_label in ("All Severities", "All MITRE IDs"):
-        assert removed_label not in html
+    assert cards == [
+        ("2", "Total"),
+        ("0", "High"),
+        ("2", "Medium"),
+        ("0", "Low"),
+        ("0", "Info"),
+        ("1", "Errors"),
+    ]
 
 
-def test_html_shows_active_filters_as_chips() -> None:
-    """An active filter is visible without opening the menu that set it."""
-    html = _html([Finding(path="HKLM\\Run", value="a.exe")])
-
-    assert 'id="filter-chips"' in html
-    assert "renderChips" in html
-
-
-def test_csv_carries_an_unreadable_hive_as_an_error_row() -> None:
-    """A gap rides in the findings' own columns, so a parser meets one table shape."""
-    csv_text = _csv(
-        [Finding(path="p", value="v")],
-        inventory=(_hive("SYSTEM", HiveStatus.OPEN_FAILED, error="OSError: bad"),),
-        hostname="HOST",
+def test_xlsx_writes_the_findings_under_the_column_headings() -> None:
+    """The workbook opens with labelled columns, so a value is read under its header."""
+    report = _report(
+        _finding(
+            value="malware.exe",
+            last_change="2026-07-20 12:00:00",
+            change_source="$MFT",
+            exists=False,
+        )
     )
-    header, gap, finding = csv.reader(io.StringIO(csv_text))
-    cells = dict(zip(header, gap, strict=True))
+    header, row = _sheet_rows(_workbook(report), "Findings")
 
-    assert cells["Severity"] == "ERROR"
-    assert cells["Path"] == "SYSTEM"
-    assert cells["Value"] == "OPEN_FAILED: OSError: bad"
-    assert cells["Hostname"] == "HOST"
-    assert len(finding) == len(header)
-
-
-def test_csv_reports_a_gap_even_without_findings() -> None:
-    """A scan that found nothing because a check failed must not write an empty file."""
-    csv_text = _csv(
-        [], failures=(CheckFailure(check_id="run_keys", error="OSError: bad cell"),)
-    )
-
-    assert len(list(csv.reader(io.StringIO(csv_text)))) == 2
-    assert "run_keys" in csv_text
-
-
-def test_csv_stays_empty_without_findings_or_gaps() -> None:
-    """A clean scan that found nothing writes no header, as it did before."""
-    assert _csv([], inventory=(_hive("SOFTWARE", HiveStatus.OPENED),)) == ""
+    assert list(header) == list(COLUMNS.values())
+    assert dict(zip(header, row, strict=True)) == {
+        **dict.fromkeys(COLUMNS.values()),
+        "Path": "HKLM\\Run",
+        "Value": "malware.exe",
+        "Technique": "Test",
+        "MITRE ID": "T0000",
+        "Description": "Test description",
+        "Access Gained": "SYSTEM",
+        "Severity": "MEDIUM",
+        "Last Change": "2026-07-20 12:00:00",
+        "Change Source": "$MFT",
+        "Change Evidence": "NOT_RUN",
+        "Exists": "False",
+        "Hostname": "HOST",
+        "Check ID": "test_check",
+    }
 
 
-def test_csv_quotes_a_formula_trigger_in_an_error_row() -> None:
-    """An attacker names the artifact, so a gap row is sanitized like a finding."""
-    csv_text = _csv(
-        [],
-        failures=(
-            CheckFailure(check_id="run_keys", artifact="=HYPERLINK()", error="boom"),
-        ),
-    )
-
-    assert "'=HYPERLINK()" in csv_text
-
-
-def test_xlsx_appends_a_hive_sheet(tmp_path: Path) -> None:
-    """The workbook gains a Hives sheet without disturbing the findings grid."""
-    workbook = _workbook(
-        [Finding(path="p", value="v")],
-        tmp_path / "report.xlsx",
-        inventory=(_hive("SYSTEM", HiveStatus.OPEN_FAILED, error="OSError: bad"),),
-    )
-
-    assert workbook.sheetnames == ["Findings", "Hives"]
-    assert workbook.active.title == "Findings"
-    assert workbook.active.cell(row=1, column=1).value == "Path"
-    assert workbook["Hives"].cell(row=2, column=1).value == "SYSTEM"
-
-
-def test_xlsx_without_inventory_has_only_the_findings_sheet(tmp_path: Path) -> None:
-    """The default keeps the workbook byte-compatible with existing consumers."""
-    workbook = _workbook([Finding(path="p", value="v")], tmp_path / "report.xlsx")
+def test_xlsx_without_findings_or_gaps_is_one_sheet_with_a_header() -> None:
+    """A scan that found nothing still yields a workbook with a header row."""
+    workbook = _workbook(_report())
 
     assert workbook.sheetnames == ["Findings"]
+    assert _sheet_rows(workbook, "Findings") == [tuple(COLUMNS.values())]
+
+
+def test_xlsx_neutralizes_formula_injection() -> None:
+    """A value starting with = is quoted so the workbook holds no live formula."""
+    workbook = _workbook(_report(_finding(value="=cmd|'/c calc.exe'!A0")))
+
+    cell = workbook["Findings"].cell(row=2, column=2)
+    assert (cell.data_type, cell.value) == ("s", "'=cmd|'/c calc.exe'!A0")
+
+
+@pytest.mark.parametrize(
+    "rejected", ["\x01", chr(0xDCFF)], ids=["control", "surrogate"]
+)
+def test_xlsx_survives_a_character_the_format_rejects(rejected: str) -> None:
+    """A character the format rejects is replaced, so the workbook still opens."""
+    (row,) = _findings_rows(_report(_finding(value=f"C:\\evil{rejected}payload.exe")))
+
+    assert row["Value"] == "C:\\evil\ufffdpayload.exe"
+
+
+def test_xlsx_fits_column_widths_to_content_up_to_a_cap() -> None:
+    """Columns are wide enough to read and never so wide that one hides the rest."""
+    sheet = _workbook(_report(_finding(path="HKLM\\Run", value="x" * 200))).active
+
+    assert sheet.column_dimensions["A"].width == len("HKLM\\Run") + 2
+    assert sheet.column_dimensions["B"].width == 60
+
+
+def test_xlsx_carries_a_failed_check_as_an_error_row_and_on_its_own_sheet() -> None:
+    """The findings sheet leads with the gap and a second sheet lists what failed."""
+    task = r"C:\Windows\System32\Tasks\Evil"
+    failures = (
+        _FAILED_CHECK,
+        CheckFailure(check_id="ghost_task", artifact=task, error="ParseError: bad"),
+    )
+    workbook = _workbook(_report(_finding(), failures=failures))
+
+    header, first, *_rest = _sheet_rows(workbook, "Findings")
+    gap = dict(zip(header, first, strict=True))
+    assert workbook.sheetnames == ["Findings", "Failed Checks"]
+    assert (gap["Severity"], gap["Check ID"], gap["Value"]) == (
+        "ERROR",
+        "run_keys",
+        "OSError: bad cell",
+    )
+    assert _sheet_rows(workbook, "Failed Checks") == [
+        ("Check", "Error"),
+        ("run_keys", "OSError: bad cell"),
+        (f"ghost_task artifact {task}", "ParseError: bad"),
+    ]
+
+
+def test_xlsx_lists_every_source_on_a_sources_sheet() -> None:
+    """The inventory travels with the workbook, read sources and lost ones alike."""
+    user_hive = SourceRecord(
+        name="NTUSER.DAT",
+        owner="alice",
+        status=SourceStatus.REPAIRED,
+        path=r"C:\Users\alice\NTUSER.DAT",
+        caveat="Uncommitted transactions",
+    )
+    workbook = _workbook(_report(_finding(), inventory=(_LOST_SOURCE, user_hive)))
+
+    assert workbook.sheetnames == ["Findings", "Sources"]
+    assert workbook.active.title == "Findings"
+    assert _sheet_rows(workbook, "Sources") == [
+        ("Source", "User", "Status", "Caveat", "Path", "Error"),
+        ("SYSTEM", None, "OPEN_FAILED", None, None, "OSError: bad hive"),
+        (
+            "NTUSER.DAT",
+            "alice",
+            "REPAIRED",
+            "Uncommitted transactions",
+            r"C:\Users\alice\NTUSER.DAT",
+            None,
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("format_name", "expected"),
+    [("console", False), ("csv", False), ("html", False), ("xlsx", True)],
+)
+def test_only_the_binary_format_requires_a_file(
+    format_name: str, expected: bool
+) -> None:
+    """A workbook is bytes, which a console cannot show; the rest are text."""
+    assert requires_file(format_name) is expected
+
+
+def test_render_writes_text_formats_to_stdout_without_a_file(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With no output path the report goes to stdout, where it can be piped."""
+    render(_report(), "console")
+
+    assert capsys.readouterr().out == "No findings.\n"
+
+
+def test_render_refuses_to_write_a_workbook_to_stdout() -> None:
+    """A workbook has no console form, so a missing target fails loudly."""
+    with pytest.raises(ValueError, match=r"^The xlsx format requires an output file$"):
+        render(_report(_finding()), "xlsx")
+
+
+def test_render_writes_a_csv_file_with_one_line_ending_per_row(tmp_path: Path) -> None:
+    """The csv writer ends its own rows; a translating file would double the CR."""
+    target = tmp_path / "report.csv"
+
+    render(_report(_finding()), "csv", target)
+
+    lines = target.read_bytes().split(b"\r\n")
+    assert [line.split(b",")[0] for line in lines] == [b"Path", b"HKLM\\Run", b""]
+    assert b"\r" not in b"".join(lines)
+
+
+def test_render_writes_an_html_file(tmp_path: Path) -> None:
+    """The page a browser opens is the one the writer produced, whole."""
+    target = tmp_path / "report.html"
+
+    render(_report(_finding(value="malware.exe")), "html", target)
+
+    page = target.read_text(encoding="utf-8")
+    assert page.startswith("<!DOCTYPE html>")
+    assert [row["value"] for row in _payload(page, "DATA")] == ["malware.exe"]
+
+
+def test_render_writes_a_text_file_as_utf8_whatever_the_host_codepage(
+    tmp_path: Path,
+) -> None:
+    """A name the legacy codepage lacks is written unchanged, as UTF-8."""
+    target = tmp_path / "report.txt"
+    path = "C:\\Users\\alice\\\u666e\u901a.exe"
+
+    render(_report(_finding(path=path)), "console", target)
+
+    assert f"Path: {path}".encode() in target.read_bytes().splitlines()
+
+
+def test_render_writes_a_workbook_file(tmp_path: Path) -> None:
+    """The binary format is written as bytes a spreadsheet program can open."""
+    target = tmp_path / "report.xlsx"
+
+    render(_report(_finding(value="malware.exe")), "xlsx", target)
+
+    assert load_workbook(target)["Findings"].cell(row=2, column=2).value == (
+        "malware.exe"
+    )
+
+
+def test_render_to_a_console_escapes_what_its_codepage_cannot_encode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name outside the console codepage is escaped and the report completes."""
+    # An attacker names the payload, so an unencodable artifact is reachable on
+    # purpose: unescaped it would take every later finding down with it.
+    legacy_console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="")
+    monkeypatch.setattr(sys, "stdout", legacy_console)
+
+    render(_report(_finding(path="C:\\Users\\alice\\\u666e\u901a.exe")), "console")
+
+    legacy_console.flush()
+    written = legacy_console.buffer.getvalue().decode("cp1252")
+    assert "Path: C:\\Users\\alice\\\\u666e\\u901a.exe\n" in written
+    assert written.endswith("Total: 1 finding(s)\n")
+
+
+def test_render_to_a_file_escapes_a_name_utf8_cannot_encode(tmp_path: Path) -> None:
+    """A lone surrogate in a file name is escaped and later findings are written."""
+    target = tmp_path / "report.txt"
+    report = _report(
+        _finding(path="evil" + chr(0xDCFF) + ".exe"), _finding(path="the one after")
+    )
+
+    render(report, "console", target)
+
+    written = target.read_text(encoding="utf-8")
+    assert "Path: evil\\udcff.exe\n" in written
+    assert "Path: the one after\n" in written

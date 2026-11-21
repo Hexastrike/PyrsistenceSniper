@@ -1,3 +1,3 @@
-"""Evidence access and Windows domain knowledge shared by every check."""
+"""Models, profiles and evidence access shared by every operating system."""
 
 from __future__ import annotations

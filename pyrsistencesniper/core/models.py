@@ -4,20 +4,10 @@ from __future__ import annotations
 
 import enum
 import re
-from dataclasses import dataclass, field
-from functools import total_ordering
-from pathlib import Path
-from typing import ClassVar, Protocol, TypeAlias
+from dataclasses import dataclass
+from typing import Generic, TypeVar
 
-
-@dataclass(frozen=True, slots=True)
-class UserProfile:
-    """User profile location within a forensic image."""
-
-    username: str
-    profile_path: Path
-    ntuser_path: Path | None = None
-    usrclass_path: Path | None = None
+TargetT = TypeVar("TargetT")
 
 
 class AccessLevel(enum.Enum):
@@ -25,10 +15,11 @@ class AccessLevel(enum.Enum):
 
     USER = "USER"
     SYSTEM = "SYSTEM"
+    ROOT = "ROOT"
 
 
-class HiveStatus(enum.Enum):
-    """Outcome of an attempt to open a registry hive."""
+class SourceStatus(enum.Enum):
+    """Outcome of an attempt to read one evidence source."""
 
     OPENED = "OPENED"
     REPAIRED = "REPAIRED"
@@ -37,47 +28,50 @@ class HiveStatus(enum.Enum):
     NOT_COLLECTED = "NOT_COLLECTED"
 
 
-ESSENTIAL_HIVES: frozenset[str] = frozenset({"SOFTWARE", "SYSTEM"})
-
-
 @dataclass(frozen=True, slots=True)
-class HiveRecord:
-    """One hive the scan expected, and what became of it."""
+class SourceRecord:
+    """One evidence source the scan expected, and what became of it."""
 
-    name: str = ""
+    name: str
+    status: SourceStatus
     owner: str = ""
     path: str = ""
-    status: HiveStatus = HiveStatus.NOT_COLLECTED
-    dirty: bool = False
+    # Whether checks depend on this source, so that its absence costs coverage
+    essential: bool = False
     error: str = ""
+    # What a reader must know when this source was expected and not read
+    loss: str = ""
+    # A condition that weakens findings from a source that was read, and why
+    caveat: str = ""
+    caveat_detail: str = ""
 
     @property
-    def cost_checks(self) -> bool:
-        """Report whether this hive's state removed checks from the scan."""
-        # SAM, SECURITY, DEFAULT and AMCACHE are absent from most collections by
-        # design, so a missing one costs nothing unless a check depends on it.
-        if self.status is HiveStatus.OPEN_FAILED:
+    def loses_coverage(self) -> bool:
+        """Report whether this source's state removed checks from the scan."""
+        # Many sources are absent from most collections by design, so a missing
+        # one costs nothing unless the platform marked it essential.
+        if self.status is SourceStatus.OPEN_FAILED:
             return True
-        return self.status is HiveStatus.NOT_COLLECTED and self.name in ESSENTIAL_HIVES
+        return self.status is SourceStatus.NOT_COLLECTED and self.essential
 
     @property
     def label(self) -> str:
-        """Name the hive, with its owner when it belongs to a user."""
+        """Name the source, with its owner when it belongs to a user."""
         return f"{self.name} [{self.owner}]" if self.owner else self.name
 
     @property
     def outcome(self) -> str:
-        """State what became of the hive, with the reason when one was recorded."""
+        """State what became of the source, with the reason when one was recorded."""
         return f"{self.status.value}: {self.error}" if self.error else self.status.value
 
 
 @dataclass(frozen=True, slots=True)
 class CheckFailure:
-    """One check, registry key or artifact that failed and contributed nothing."""
+    """One check, evidence source or artifact that failed and contributed nothing."""
 
     check_id: str = ""
     error: str = ""
-    # The key or file that was lost, empty when the whole check produced nothing
+    # The source or file that was lost, empty when the whole check produced nothing
     artifact: str = ""
 
     @property
@@ -101,49 +95,42 @@ class ChangeEvidence(enum.Enum):
     RESOLVED = "RESOLVED"
 
 
-@total_ordering
 class Severity(enum.Enum):
-    """Finding classification, ordered by declaration: INFO < LOW < MEDIUM < HIGH."""
+    """Finding classification, in rising order: INFO, LOW, MEDIUM, HIGH."""
 
     INFO = "INFO"
     LOW = "LOW"
     MEDIUM = "MEDIUM"
     HIGH = "HIGH"
 
-    def __lt__(self, other: Severity) -> bool:
-        if not isinstance(other, Severity):
-            return NotImplemented
-        members = list(Severity)
-        return members.index(self) < members.index(other)
+    @property
+    def rank(self) -> int:
+        """Return the position of this level, higher meaning more severe."""
+        return _SEVERITY_RANK[self]
+
+
+_SEVERITY_RANK = {level: rank for rank, level in enumerate(Severity)}
 
 
 @dataclass(frozen=True, slots=True)
+class TimeEvidence:
+    """Base of the evidence descriptors a platform's time sources resolve."""
+
+
+@dataclass(frozen=True, slots=True)
+class FileWriteTime(TimeEvidence):
+    """Time evidence: the recorded metadata of a file inside the image."""
+
+    path: str = ""
+    weak: bool = False
+
+
+# One record serves every operating system. A column only one system can fill
+# (signer and is_builtin on Windows) stays empty or None elsewhere,
+# which a report shows as blank and a rule treats as a condition not met.
+@dataclass(frozen=True, slots=True)
 class Finding:
     """Immutable record representing one detected persistence mechanism."""
-
-    FIELDS: ClassVar[dict[str, str]] = {
-        "path": "Path",
-        "value": "Value",
-        "technique": "Technique",
-        "mitre_id": "MITRE ID",
-        "description": "Description",
-        "access_gained": "Access Gained",
-        "severity": "Severity",
-        "last_change": "Last Change",
-        "change_source": "Change Source",
-        "change_evidence": "Change Evidence",
-        "is_lolbin": "LOLBin",
-        "launcher": "Launcher",
-        "exists": "Exists",
-        "sha256": "SHA256",
-        "is_builtin": "Builtin",
-        "is_in_os_directory": "OS Directory",
-        "signer": "Signer",
-        "hostname": "Hostname",
-        "check_id": "Check ID",
-        "references": "References",
-        "triage_notes": "Triage Notes",
-    }
 
     path: str = ""
     value: str = ""
@@ -161,29 +148,40 @@ class Finding:
     signer: str = ""
     hostname: str = ""
     check_id: str = ""
-    references: tuple[str, ...] = field(default_factory=tuple)
+    references: tuple[str, ...] = ()
     # Why the resolved target deserves a second look, empty when nothing does
     triage_notes: str = ""
     severity: Severity = Severity.MEDIUM
     last_change: str = ""
     change_source: str = ""
     change_evidence: ChangeEvidence = ChangeEvidence.NOT_RUN
-    # Not in FIELDS: names the file resolution inspects, never a report column
+    # The command line the entry runs when the value is not it: None reads the
+    # value as the command line, an empty string says nothing is executed
+    command: str | None = None
+    # The file resolution inspects when no command line names it
     resolve_target: str = ""
-    # Not in FIELDS: evidence descriptors the timeline stage resolves
-    time_evidence: tuple[TimeEvidence, ...] = field(default_factory=tuple)
-    # Not in FIELDS: every candidate considered, HTML tooltip only
-    change_candidates: tuple[str, ...] = field(default_factory=tuple)
+    # Evidence descriptors the timeline stage resolves
+    time_evidence: tuple[TimeEvidence, ...] = ()
+    # Every candidate the timeline stage considered, for a report's detail pane
+    change_candidates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class ScanReport:
     """Everything one scan hands a renderer: findings and what the scan lost."""
 
-    findings: list[Finding] = field(default_factory=list)
-    inventory: tuple[HiveRecord, ...] = ()
+    findings: tuple[Finding, ...] = ()
+    inventory: tuple[SourceRecord, ...] = ()
     failures: tuple[CheckFailure, ...] = ()
     hostname: str = ""
+    # How the scanned system's change columns are dated, and from which artifacts
+    change_basis: str = ""
+    change_artifacts: str = ""
+
+    @property
+    def lost_sources(self) -> tuple[SourceRecord, ...]:
+        """Return the sources whose state removed checks from the scan."""
+        return tuple(record for record in self.inventory if record.loses_coverage)
 
 
 class MatchResult(enum.Enum):
@@ -207,122 +205,47 @@ MATCH_TO_SEVERITY: dict[MatchResult, Severity] = {
 
 @dataclass(frozen=True, slots=True)
 class FilterRule:
-    """Allowlist rule that suppresses matching findings during policy evaluation."""
+    """One allow or block rule: the conditions a finding must meet to match it."""
 
     reason: str = ""
-    value_matches: str = ""
-    path_matches: str = ""
+    value_matches: re.Pattern[str] | None = None
+    path_matches: re.Pattern[str] | None = None
     signer: str = ""
     hash: str = ""
-    not_lolbin: bool = False
 
     def match_result(self, finding: Finding) -> MatchResult:
         """Classify how well this rule matches the finding."""
-        # NONE when the rule states no conditions. Signer is a soft condition:
-        # it degrades the result to PARTIAL rather than NONE, so an unsigned but
-        # otherwise legitimate binary keeps its allowlist match.
-        core_pass: list[bool] = []
-
-        if self.not_lolbin:
-            core_pass.append(
-                not finding.is_lolbin and finding.is_lolbin is not None,
+        # Value, path and hash are hard conditions. The signer is a soft one:
+        # failing it alone degrades the match to PARTIAL, so an unsigned but
+        # otherwise legitimate binary keeps its place on the allowlist.
+        hard = [
+            pattern.search(text) is not None
+            for pattern, text in (
+                (self.value_matches, finding.value),
+                (self.path_matches, finding.path),
             )
-        if self.value_matches:
-            core_pass.append(
-                bool(re.search(self.value_matches, finding.value, re.IGNORECASE)),
-            )
-        if self.path_matches:
-            core_pass.append(
-                bool(re.search(self.path_matches, finding.path, re.IGNORECASE)),
-            )
+            if pattern is not None
+        ]
         if self.hash:
-            core_pass.append(finding.sha256.lower() == self.hash.lower())
-
-        signer_ok = not self.signer or (
-            bool(finding.signer) and self.signer.lower() in finding.signer.lower()
-        )
-
-        if not core_pass and not self.signer:
+            hard.append(finding.sha256.lower() == self.hash.lower())
+        if not all(hard) or not (hard or self.signer):
             return MatchResult.NONE
-        if not all(core_pass):
-            return MatchResult.NONE
-        if signer_ok:
+        if self.signer.lower() in finding.signer.lower():
             return MatchResult.FULL
-        return MatchResult.PARTIAL if core_pass else MatchResult.NONE
-
-    def matches(self, finding: Finding) -> bool:
-        """Return True if all non-empty rule fields match the finding (AND logic)."""
-        return self.match_result(finding) == MatchResult.FULL
-
-
-class KeyProtocol(Protocol):
-    """Structural type for registry key objects (pyregf.key)."""
-
-    def get_name(self) -> str: ...
-    def get_number_of_sub_keys(self) -> int: ...
-    def get_sub_key(self, index: int) -> KeyProtocol: ...
-    def get_number_of_values(self) -> int: ...
-    def get_value(self, index: int) -> KeyProtocol: ...
-
-
-class HiveProtocol(Protocol):
-    """Structural type for registry hive file handles (pyregf.file)."""
-
-    def get_key_by_path(self, path: str) -> KeyProtocol | None:
-        """Resolve a registry key by its backslash-delimited path."""
-        ...
-
-
-class HiveScope(enum.Enum):
-    """Specifies whether a registry target uses HKLM, HKU, or both."""
-
-    HKLM = "HKLM"
-    HKU = "HKU"
-    BOTH = "BOTH"
+        return MatchResult.PARTIAL if hard else MatchResult.NONE
 
 
 @dataclass(frozen=True, slots=True)
-class RegistryTarget:
-    """Describes a single registry path and value selector to scan."""
-
-    path: str = ""
-    values: str = "*"
-    scope: HiveScope = HiveScope.BOTH
-    recurse: bool = False
-    include_wow64: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class FileWriteTime:
-    """Time evidence: the $MFT record of a file inside the image."""
-
-    path: str = ""
-    weak: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class EventLogTime:
-    """Time evidence: matching records in an event log channel."""
-
-    channel: str = ""
-    event_ids: tuple[int, ...] = field(default_factory=tuple)
-    match_field: str = ""
-    match_value: str = ""
-
-
-TimeEvidence: TypeAlias = FileWriteTime | EventLogTime
-
-
-@dataclass(frozen=True, slots=True)
-class CheckDefinition:
+class CheckDefinition(Generic[TargetT]):
     """Immutable specification of a persistence check's metadata and targets."""
 
-    id: str = ""
-    technique: str = ""
-    mitre_id: str = ""
-    description: str = ""
-    targets: tuple[RegistryTarget, ...] = field(default_factory=tuple)
-    references: tuple[str, ...] = field(default_factory=tuple)
+    id: str
+    technique: str
+    mitre_id: str
+    description: str
+    # What the platform's declarative engine reads, empty for a hand-written check
+    targets: tuple[TargetT, ...] = ()
+    references: tuple[str, ...] = ()
 
     @property
     def reference_links(self) -> tuple[str, ...]:

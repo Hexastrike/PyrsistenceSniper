@@ -1,17 +1,17 @@
-"""Base class and shared helpers for persistence detection plugins."""
+"""Base class shared by the persistence checks of every operating system."""
 
 from __future__ import annotations
 
-from typing import ClassVar
+from abc import ABC, abstractmethod
+from typing import Any, ClassVar
 
-from pyrsistencesniper.core.context import AnalysisContext
 from pyrsistencesniper.core.models import (
     AccessLevel,
     CheckDefinition,
     Finding,
     TimeEvidence,
 )
-from pyrsistencesniper.detection.engine import execute_definition
+from pyrsistencesniper.core.platform import ScanContext
 
 # Plugins filter at two levels, and the split is load-bearing.
 #   run(): reject values that are not valid findings at all - garbage data,
@@ -23,23 +23,24 @@ from pyrsistencesniper.detection.engine import execute_definition
 # Suppress inside run() only when no evidence could make the value a finding.
 
 
-class PersistencePlugin:
+class PersistencePlugin(ABC):
     """Base class for persistence detection plugins."""
 
-    definition: ClassVar[CheckDefinition]
+    definition: ClassVar[CheckDefinition[Any]]
+    # The platform whose images this check reads, set by each OS base class
+    platform: ClassVar[str]
 
-    def __init__(self, context: AnalysisContext) -> None:
+    def __init__(self, context: ScanContext) -> None:
         self.context = context
-        self.registry = context.registry
-        self.filesystem = context.filesystem
 
-    def _make_finding(
+    def make_finding(
         self,
         path: str,
         value: str,
         access: AccessLevel,
         *,
         description: str = "",
+        command: str | None = None,
         resolve_target: str = "",
         time_evidence: tuple[TimeEvidence, ...] = (),
     ) -> Finding:
@@ -55,38 +56,11 @@ class PersistencePlugin:
             hostname=self.context.hostname,
             check_id=check.id,
             references=check.reference_links,
+            command=command,
             resolve_target=resolve_target,
             time_evidence=time_evidence,
         )
 
-    # Users\Default User is a junction onto Users\Default, and a redirected
-    # folder often resolves onto the default one, so one file is reachable by
-    # more than one route and would otherwise be counted once per route.
-    def _report_file(
-        self,
-        artifact: str,
-        access: AccessLevel,
-        findings: list[Finding],
-        reported: set[str],
-    ) -> None:
-        """Record a file as its own finding, once however many paths reach it."""
-        key = artifact.casefold()
-        if key in reported:
-            return
-        reported.add(key)
-        findings.append(
-            self._make_finding(
-                path=artifact,
-                value=artifact,
-                access=access,
-                resolve_target=artifact,
-            )
-        )
-
+    @abstractmethod
     def run(self) -> list[Finding]:
-        """Run the declarative engine; override for detection it cannot express."""
-        return execute_definition(
-            self.definition,
-            self.context,
-            self._make_finding,
-        )
+        """Return the findings this check produces for the scanned image."""

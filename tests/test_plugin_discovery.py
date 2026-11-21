@@ -1,24 +1,37 @@
-"""Discovery tests: a broken plugin module may cost only the coverage it owns."""
+"""Tests for the check registry and for discovery that survives a broken module."""
 
 from __future__ import annotations
 
 import importlib
+import logging
 import sys
+from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
+from unittest.mock import patch
 
 import pytest
-from pyrsistencesniper import plugins as plugins_package
+from pyrsistencesniper import plugins
 from pyrsistencesniper.core import ledger
+from pyrsistencesniper.core.models import CheckDefinition, Finding
 from pyrsistencesniper.plugins import (
     PLUGIN_REGISTRY,
     discover_plugins,
+    register_plugin,
 )
+from pyrsistencesniper.plugins import linux as linux_plugins
+from pyrsistencesniper.plugins.base import PersistencePlugin
+
+# The number of checks each platform ships. A check that stops registering
+# drops out of every scan without an error, so the count is pinned here and a
+# check added or retired on purpose changes it in this one place.
+_SHIPPED_CHECKS = {"linux": 5, "windows": 125}
 
 _PROBE_SOURCES: dict[str, str] = {
     "probe_broken_package/__init__.py": 'raise ImportError("no probe_dependency")',
-    "probe_broken_package/probe_child_one.py": "",
-    "probe_broken_package/probe_child_two.py": "",
+    "probe_broken_package/probe_hidden_child.py": "",
     "probe_crashing_module.py": 'raise RuntimeError("probe module blew up")',
     "probe_crashing_package/__init__.py": 'raise RuntimeError("probe package blew up")',
     "probe_crashing_package/probe_hidden_child.py": "",
@@ -27,97 +40,139 @@ _PROBE_SOURCES: dict[str, str] = {
     "probe_healthy_package/probe_nested_module.py": "",
 }
 
-_EXPECTED_PROBE_FAILURES = {
-    "pyrsistencesniper.plugins.probe_broken_package",
-    "pyrsistencesniper.plugins.probe_broken_package.probe_child_one",
-    "pyrsistencesniper.plugins.probe_broken_package.probe_child_two",
-    "pyrsistencesniper.plugins.probe_crashing_module",
-    "pyrsistencesniper.plugins.probe_crashing_package",
-    "pyrsistencesniper.plugins.probe_crashing_package.probe_hidden_child",
+# A module below a package that would not import is lost with that package and
+# is reported under the package's name.
+_LOST_PROBES = {
+    "probe_broken_package": "ImportError: no probe_dependency",
+    "probe_crashing_module": "RuntimeError: probe module blew up",
+    "probe_crashing_package": "RuntimeError: probe package blew up",
 }
 
-_EXPECTED_PROBE_IMPORTS = {
-    "pyrsistencesniper.plugins.probe_healthy_module",
-    "pyrsistencesniper.plugins.probe_healthy_package",
-    "pyrsistencesniper.plugins.probe_healthy_package.probe_nested_module",
+_IMPORTED_PROBES = {
+    "probe_healthy_module",
+    "probe_healthy_package",
+    "probe_healthy_package.probe_nested_module",
 }
 
 
-def _build_probe_tree(root: Path) -> None:
-    """Write a plugin subtree whose broken packages hide more modules beneath them."""
+class _FirstCheck(PersistencePlugin):
+    """Check that exists only to be registered under a shared id."""
+
+    definition = CheckDefinition(
+        id="shared", technique="Stub", mitre_id="T0000", description="A stub."
+    )
+    platform = "stub"
+
+    def run(self) -> list[Finding]:
+        """Find nothing."""
+        return []
+
+
+class _SecondCheck(_FirstCheck):
+    """A different class claiming the id the first check holds."""
+
+
+def _probe_modules() -> set[str]:
+    """Return the full names of the probe modules that are imported right now."""
+    return {name for name in sys.modules if ".probe_" in name}
+
+
+def _lost_probes() -> dict[str, str]:
+    """Return the probe modules discovery recorded as lost, each with its reason."""
+    return {
+        failure.check_id: failure.error
+        for failure in ledger.failures()
+        if ".probe_" in failure.check_id
+    }
+
+
+@contextmanager
+def _grafted_probes(package: ModuleType, root: Path) -> Iterator[None]:
+    """Graft a subtree of failing and healthy modules onto a real plugin package."""
     for relative_path, body in _PROBE_SOURCES.items():
         module_path = root / relative_path
         module_path.parent.mkdir(parents=True, exist_ok=True)
         module_path.write_text(f'"""Probe module."""\n\n{body}\n', encoding="utf-8")
-
-
-def _purge_probe_modules() -> None:
-    """Forget every imported probe module so the next discovery starts from scratch."""
-    for modname in [
-        name
-        for name in sys.modules
-        if name.startswith("pyrsistencesniper.plugins.probe_")
-    ]:
-        del sys.modules[modname]
-
-
-def _imported_probe_modules() -> set[str]:
-    """Return the probe modules the discovery walk actually imported."""
-    return {
-        name
-        for name in sys.modules
-        if name.startswith("pyrsistencesniper.plugins.probe_")
-    }
-
-
-def _probe_failures() -> set[str]:
-    """Return the probe modules the discovery walk recorded as lost coverage."""
-    return {
-        failure.check_id
-        for failure in ledger.failures()
-        if failure.check_id.startswith("pyrsistencesniper.plugins.probe_")
-    }
-
-
-@pytest.fixture
-def probe_tree(tmp_path: Path) -> Iterator[None]:
-    """Graft a subtree of failing and healthy modules onto the real plugin package."""
-    _build_probe_tree(tmp_path)
-    plugins_package.__path__.append(str(tmp_path))
+    package.__path__.append(str(root))
     importlib.invalidate_caches()
     try:
         yield
     finally:
-        plugins_package.__path__.remove(str(tmp_path))
-        _purge_probe_modules()
+        package.__path__.remove(str(root))
+        for name in _probe_modules():
+            del sys.modules[name]
         importlib.invalidate_caches()
 
 
-@pytest.mark.usefixtures("probe_tree")
-def test_broken_package_records_every_module_it_hides() -> None:
-    """A package whose __init__ raises must report each check it takes down with it."""
+@pytest.mark.parametrize(
+    ("package", "platform"),
+    [(plugins, ""), (linux_plugins, "linux")],
+    ids=["every platform", "one platform"],
+)
+def test_broken_module_costs_its_own_checks_and_is_recorded_with_its_cause(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    package: ModuleType,
+    platform: str,
+) -> None:
+    """Whatever a module or package raises, it is named once and its siblings load."""
+    prefix = f"{package.__name__}."
+    with (
+        _grafted_probes(package, tmp_path),
+        caplog.at_level(logging.WARNING, logger="pyrsistencesniper.plugins"),
+    ):
+        discover_plugins(platform)
+
+        assert _lost_probes() == {
+            prefix + name: reason for name, reason in _LOST_PROBES.items()
+        }
+        assert _probe_modules() == {prefix + name for name in _IMPORTED_PROBES}
+    assert sorted(caplog.messages) == [
+        f"Failed to import plugin module {prefix}{name}"
+        for name in sorted(_LOST_PROBES)
+    ]
+
+
+def test_discovery_of_one_platform_imports_no_other_platforms_modules(
+    tmp_path: Path,
+) -> None:
+    """A Linux scan neither pays for nor fails on a module outside its package."""
+    with _grafted_probes(plugins, tmp_path):
+        discover_plugins("linux")
+
+        assert _probe_modules() == set()
+        assert _lost_probes() == {}
+
+
+def test_shipped_plugin_tree_registers_every_check_and_loses_none() -> None:
+    """The shipped tree imports cleanly and registers the pinned number of checks."""
     discover_plugins()
-    assert _probe_failures() == _EXPECTED_PROBE_FAILURES
 
-
-@pytest.mark.usefixtures("probe_tree")
-def test_package_raising_non_import_error_does_not_abort_discovery() -> None:
-    """A package raising anything other than ImportError must not end the scan."""
-    discover_plugins()
-    assert "pyrsistencesniper.plugins.probe_crashing_package" in _probe_failures()
-    assert "pyrsistencesniper.plugins.probe_healthy_module" in sys.modules
-
-
-@pytest.mark.usefixtures("probe_tree")
-def test_healthy_modules_beside_broken_ones_stay_quiet() -> None:
-    """Modules that import cleanly must be loaded and must record no failure."""
-    discover_plugins()
-    assert _imported_probe_modules() == _EXPECTED_PROBE_IMPORTS
-    assert not _probe_failures() & _EXPECTED_PROBE_IMPORTS
-
-
-def test_real_plugin_tree_imports_without_failure() -> None:
-    """The shipped plugin tree must register its checks and record no lost coverage."""
-    discover_plugins()
     assert ledger.failures() == ()
-    assert len(PLUGIN_REGISTRY) > 100
+    assert Counter(check.platform for check in PLUGIN_REGISTRY.values()) == (
+        _SHIPPED_CHECKS
+    )
+
+
+def test_two_checks_cannot_share_an_id() -> None:
+    """Overwriting a duplicate id would drop the replaced check from every scan."""
+    with patch.dict(PLUGIN_REGISTRY, {}, clear=True):
+        register_plugin(_FirstCheck)
+
+        with pytest.raises(ValueError, match="duplicate check id") as refusal:
+            register_plugin(_SecondCheck)
+
+        assert dict(PLUGIN_REGISTRY) == {"shared": _FirstCheck}
+    assert str(refusal.value) == (
+        f"duplicate check id 'shared': {__name__}._FirstCheck and "
+        f"{__name__}._SecondCheck"
+    )
+
+
+def test_registering_a_check_again_is_harmless() -> None:
+    """A module imported twice registers the same class, which is accepted."""
+    with patch.dict(PLUGIN_REGISTRY, {}, clear=True):
+        assert register_plugin(_FirstCheck) is _FirstCheck
+        assert register_plugin(_FirstCheck) is _FirstCheck
+
+        assert dict(PLUGIN_REGISTRY) == {"shared": _FirstCheck}

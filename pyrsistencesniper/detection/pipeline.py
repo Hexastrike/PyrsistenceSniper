@@ -5,24 +5,21 @@ from __future__ import annotations
 import dataclasses
 import logging
 from collections.abc import Callable
-from pathlib import Path
 
 from pyrsistencesniper.core import ledger
-from pyrsistencesniper.core.context import AnalysisContext
-from pyrsistencesniper.core.models import (
-    Finding,
-    Severity,
-)
+from pyrsistencesniper.core.models import Finding, Severity
+from pyrsistencesniper.core.platform import ScanContext
 from pyrsistencesniper.core.profile import DetectionProfile
-from pyrsistencesniper.core.resolver import ResolutionPipeline
 from pyrsistencesniper.plugins import (
     PLUGIN_REGISTRY,
     discover_plugins,
 )
 from pyrsistencesniper.plugins.base import PersistencePlugin
-from pyrsistencesniper.timeline.executor import TimelineExecutor
 
 logger = logging.getLogger(__name__)
+
+# Called with the stage name, the item being worked on and the item count.
+ProgressCallback = Callable[[str, int, int], None]
 
 
 def _technique_matches(plugin_cls: type[PersistencePlugin], tokens: set[str]) -> bool:
@@ -35,25 +32,27 @@ def _technique_matches(plugin_cls: type[PersistencePlugin], tokens: set[str]) ->
 
 
 def _select_plugins(
+    platform: str,
     profile: DetectionProfile,
     technique_filter: tuple[str, ...],
 ) -> list[type[PersistencePlugin]]:
-    """Discover plugins and filter by profile + technique selection."""
-    discover_plugins()
+    """Discover plugins and filter by platform, profile and technique selection."""
+    discover_plugins(platform)
     tokens = set(technique_filter)
 
     return [
         plugin_cls
         for plugin_cls in PLUGIN_REGISTRY.values()
-        if profile.policy_for(plugin_cls.definition.id).enabled
+        if plugin_cls.platform == platform
+        and profile.policy_for(plugin_cls.definition.id).enabled
         and (not tokens or _technique_matches(plugin_cls, tokens))
     ]
 
 
 def _execute_plugins(
     plugins: list[type[PersistencePlugin]],
-    context: AnalysisContext,
-    progress: Callable[[str, int, int], None] | None,
+    context: ScanContext,
+    progress: ProgressCallback | None,
 ) -> list[Finding]:
     """Execute each plugin and collect raw findings, isolating failures."""
     findings: list[Finding] = []
@@ -65,6 +64,8 @@ def _execute_plugins(
         try:
             plugin = plugin_cls(context=context)
             findings.extend(plugin.run())
+        # RecursionError and MemoryError are caught with the rest on purpose: a
+        # file built to exhaust one check costs that check and the scan goes on.
         except Exception as exc:
             logger.warning(
                 "Check %s failed and produced no findings: %s: %s",
@@ -78,12 +79,12 @@ def _execute_plugins(
     return findings
 
 
-def _deduplicate(findings: list[Finding]) -> list[Finding]:
+def _deduplicate(findings: list[Finding], context: ScanContext) -> list[Finding]:
     """Drop repeats within one check; the same value from two checks is signal."""
     seen: set[tuple[str, str, str]] = set()
     unique: list[Finding] = []
     for finding in findings:
-        identity = (finding.check_id, finding.path.casefold(), finding.value)
+        identity = (finding.check_id, context.path_key(finding.path), finding.value)
         if identity in seen:
             continue
         seen.add(identity)
@@ -96,9 +97,8 @@ def _deduplicate(findings: list[Finding]) -> list[Finding]:
 def _apply_stage(
     findings: list[Finding],
     stage: str,
-    detail: str,
     operation: Callable[[Finding], Finding],
-    progress: Callable[[str, int, int], None] | None,
+    progress: ProgressCallback | None,
 ) -> list[Finding]:
     """Run one per-finding stage, keeping a finding the stage could not process."""
     total = len(findings)
@@ -110,62 +110,57 @@ def _apply_stage(
             processed.append(operation(finding))
         except Exception as exc:
             logger.warning(
-                "Could not resolve %s for %s finding: %s: %s",
-                detail,
+                "%s failed for a %s finding: %s: %s",
+                stage,
                 finding.check_id,
                 type(exc).__name__,
                 exc,
             )
             logger.debug("%s error details:", stage, exc_info=True)
+            ledger.record_artifact_failure(
+                finding.check_id,
+                finding.path,
+                f"{stage} failed: {ledger.describe_failure(exc)}",
+            )
             processed.append(finding)
     return processed
 
 
-def _classify_and_filter(
-    findings: list[Finding],
-    profile: DetectionProfile,
-    min_severity: Severity,
-) -> list[Finding]:
-    """Classify each finding's severity. Keep only those at or above the threshold."""
-    result: list[Finding] = []
-    for finding in findings:
-        severity = profile.policy_for(finding.check_id).classify(finding)
-        updated = dataclasses.replace(finding, severity=severity)
-        if severity >= min_severity:
-            result.append(updated)
-    return result
+def _classify(findings: list[Finding], profile: DetectionProfile) -> list[Finding]:
+    """Return every finding with the severity the profile assigns it."""
+    return [
+        dataclasses.replace(
+            finding, severity=profile.policy_for(finding.check_id).classify(finding)
+        )
+        for finding in findings
+    ]
 
 
 def run_pipeline(
-    context: AnalysisContext,
+    context: ScanContext,
     *,
     profile: DetectionProfile,
     technique_filter: tuple[str, ...] = (),
     min_severity: Severity = Severity.MEDIUM,
-    mft_path: Path | None = None,
     timeline: bool = True,
-    progress: Callable[[str, int, int], None] | None = None,
+    progress: ProgressCallback | None = None,
 ) -> list[Finding]:
     """Run the full detection pipeline and return resolved, classified findings."""
-    plugins = _select_plugins(profile, technique_filter)
+    plugins = _select_plugins(context.platform, profile, technique_filter)
     if not plugins:
         return []
 
     raw = _execute_plugins(plugins, context, progress)
     resolved = _apply_stage(
-        _deduplicate(raw),
-        "Resolving findings",
-        "metadata",
-        ResolutionPipeline(context.filesystem).resolve,
-        progress,
+        _deduplicate(raw, context), "Resolving findings", context.resolve, progress
     )
-    classified = _classify_and_filter(resolved, profile, min_severity)
+    reported = [
+        finding
+        for finding in _classify(resolved, profile)
+        if finding.severity.rank >= min_severity.rank
+    ]
     if timeline:
-        classified = _apply_stage(
-            classified,
-            "Resolving timestamps",
-            "timestamps",
-            TimelineExecutor(context, mft_path=mft_path).timestamp,
-            progress,
+        reported = _apply_stage(
+            reported, "Resolving timestamps", context.timestamp, progress
         )
-    return classified
+    return reported

@@ -1,25 +1,78 @@
-"""Filesystem helpers for resolving Windows paths and inspecting files."""
+"""Host file access for image content: guarded probes and bounded reads."""
 
 from __future__ import annotations
 
 import errno
-import functools
 import hashlib
 import logging
 import os
-from pathlib import Path, PureWindowsPath
+import stat
+from pathlib import Path
 
 from pyrsistencesniper.core import ledger
-from pyrsistencesniper.core.windows import (
-    canonicalize_windows_path,
-    io_path,
-    is_representable_windows_path,
-    on_windows,
-)
 
 logger = logging.getLogger(__name__)
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+_HASH_CHUNK_BYTES = 65536
+
+_LONG_PATH_PREFIX = "\\\\?\\"
+_UNC_PREFIX = "\\\\"
+_LONG_PATH_UNC_PREFIX = "\\\\?\\UNC\\"
+
+# Win32 caps a path at MAX_PATH (260) and a directory at MAX_PATH minus room for
+# an 8.3 name, so 248 is the first length at which any call may start refusing.
+_LONG_PATH_LIMIT = 248
+
+
+def on_windows() -> bool:
+    """Report whether this process is running on Windows itself."""
+    # The one place the host OS is read, and what a test of the Win32-only
+    # branches patches. Patching os.name on Python 3.11 also changes what
+    # pathlib.Path() builds and makes any bare Path() on POSIX raise.
+    return os.name == "nt"
+
+
+def io_path(path: Path) -> Path:
+    """Return the path to hand a syscall, prefixed where Windows needs it."""
+    # With LongPathsEnabled at 0, Win32 reports a path at or over MAX_PATH as
+    # "not found", which a scanner cannot tell from an absent file. The prefix
+    # lifts the limit but disables normalization, so it is applied only to an
+    # absolute path with no relative segment, and only where the result goes
+    # straight to the OS. Never use it for a path that is logged or compared
+    # against the image root, which is why resolve() does not.
+    if not on_windows():
+        return path
+    text = str(path)
+    if len(text) < _LONG_PATH_LIMIT or text.startswith(_LONG_PATH_PREFIX):
+        return path
+    if not path.is_absolute() or ".." in path.parts:
+        return path
+    if text.startswith(_UNC_PREFIX):
+        return Path(_LONG_PATH_UNC_PREFIX + text[len(_UNC_PREFIX) :])
+    return Path(_LONG_PATH_PREFIX + text)
+
+
+# Every whole-file read of something the image supplies goes through here. A
+# hostile image names its own file sizes, so an uncapped read hands it the
+# scanner's memory.
+def read_bounded(path: Path, limit: int) -> bytes:
+    """Read a whole file, raising ValueError when it is larger than the limit."""
+    with io_path(path).open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"file exceeds {limit} bytes")
+    return data
+
+
+def sha256_of(path: Path) -> str:
+    """Return the hex SHA-256 of a file, raising OSError when it cannot be read."""
+    hasher = hashlib.sha256()
+    with io_path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_HASH_CHUNK_BYTES), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def _is_reparse_point(path: Path) -> bool:
@@ -91,89 +144,50 @@ def safe_iterdir(directory: Path) -> list[Path]:
         # the caller's path so it never leaks into logs or comparisons.
         return [directory / child.name for child in io_path(directory).iterdir()]
     except OSError as error:
-        # No traceback here: _record_skip logs one where the cause warrants it,
-        # and a directory that is merely absent does not warrant one at all.
-        logger.debug("Cannot read directory: %s", directory)
         _record_skip(directory, error)
         return []
 
 
-class FilesystemHelper:
-    """Resolves Windows paths to host paths and inspects files under the image root."""
+def is_link(status: os.stat_result) -> bool:
+    """Report whether an lstat result describes a symbolic link or a junction."""
+    if stat.S_ISLNK(status.st_mode):
+        return True
+    return getattr(status, "st_reparse_tag", 0) == _REPARSE_TAG_MOUNT_POINT
 
-    def __init__(self, image_root: Path) -> None:
-        self._root = image_root
 
-    @property
-    def image_root(self) -> Path:
-        """Return the image root every resolved path stays under."""
-        return self._root
+def _leads_elsewhere(entry: os.DirEntry[str]) -> bool:
+    """Report whether a directory entry is a symbolic link or a junction."""
+    if entry.is_symlink():
+        return True
+    if not on_windows():
+        return False
+    try:
+        return is_link(entry.stat(follow_symlinks=False))
+    except OSError:
+        return False
 
-    # Resolved once: every lookup compares against it, and resolving it per
-    # call doubles the filesystem round trips of a scan.
-    @functools.cached_property
-    def _resolved_root(self) -> Path | None:
-        """Return the image root with links followed, or None when it cannot be."""
-        try:
-            return self._root.resolve()
-        except (OSError, ValueError):
-            logger.debug("Unresolvable image root: %s", self._root, exc_info=True)
-            return None
 
-    def resolve(self, windows_path: str) -> Path:
-        """Map a Windows path to an absolute host path under the image root."""
-        # Values come from untrusted images and can be oversized or contain NUL,
-        # which the platform rejects outright. Such a value resolves to the image
-        # root rather than raising, so one poisoned artifact cannot end the scan.
-        canonical = canonicalize_windows_path(windows_path)
-        if not canonical:
-            return self._root
-        if not is_representable_windows_path(canonical):
-            # Truncated: logging the whole value is the amplification this guards.
-            logger.debug("Path longer than Windows allows: %s", canonical[:80])
-            return self._root
-        root = self._resolved_root
-        if root is None:
-            return self._root
-        try:
-            joined = (self._root / PureWindowsPath(canonical)).resolve()
-        except (OSError, ValueError):
-            logger.debug("Unresolvable path: %s", windows_path, exc_info=True)
-            return self._root
-        if not joined.is_relative_to(root):
-            logger.warning("Path escapes image root, ignoring: %s", windows_path)
-            return self._root
-        return joined
-
-    def image_relative(self, host_path: Path) -> str:
-        """Return a host path as the Windows path it occupies inside the image."""
-        try:
-            return str(PureWindowsPath(host_path.relative_to(self._root)))
-        except ValueError:
-            # A path from outside the image is still the best identity a
-            # finding has, so it is reported whole rather than dropped.
-            logger.debug(
-                "Path not relative to image root: %s", host_path, exc_info=True
-            )
-            return str(host_path)
-
-    def exists(self, windows_path: str) -> bool | None:
-        """Report whether the resolved path is a file, None when it cannot be read."""
-        # Absence is evidence downstream; an unreadable path is not evidence of it.
-        return safe_is_file(self.resolve(windows_path))
-
-    def sha256(self, windows_path: str) -> str:
-        """Return the hex SHA-256 digest of the file, or empty string on error."""
-        resolved = self.resolve(windows_path)
-        try:
-            hasher = hashlib.sha256()
-            with io_path(resolved).open("rb") as file_handle:
-                for chunk in iter(lambda: file_handle.read(65536), b""):
-                    hasher.update(chunk)
-            return hasher.hexdigest()
-        except FileNotFoundError:
-            logger.debug("SHA-256 skipped, file not in collection: %s", resolved)
-            return ""
-        except OSError:
-            logger.debug("SHA-256 failed for %s", resolved, exc_info=True)
-            return ""
+# A link inside an image points wherever its author chose. On a mounted image
+# that is the analyst's own disk, and two links pointing at each other make a
+# walk that never ends, so a walk of image content lists through here.
+def list_directory(directory: Path) -> tuple[list[Path], list[Path]]:
+    """Return a directory's subdirectories and regular files, links left out."""
+    subdirectories: list[Path] = []
+    files: list[Path] = []
+    try:
+        with os.scandir(io_path(directory)) as entries:
+            for entry in entries:
+                try:
+                    if _leads_elsewhere(entry):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirectories.append(directory / entry.name)
+                    elif entry.is_file(follow_symlinks=False):
+                        files.append(directory / entry.name)
+                except OSError as error:
+                    _record_skip(directory / entry.name, error)
+    except OSError as error:
+        _record_skip(directory, error)
+    subdirectories.sort(key=lambda path: path.name.casefold())
+    files.sort(key=lambda path: path.name.casefold())
+    return subdirectories, files

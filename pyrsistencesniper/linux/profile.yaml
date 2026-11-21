@@ -1,0 +1,10 @@
+# Built-in allow/block rules for known-good Linux defaults.
+# A file passed with --profile replaces these rules.
+#
+# Empty until package provenance is read: a rule that allows a file must name
+# the package that owns it. Every finding is reported at its default severity.
+
+allow: []
+block: []
+
+checks: {}

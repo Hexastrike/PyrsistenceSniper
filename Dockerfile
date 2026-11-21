@@ -18,5 +18,6 @@ FROM python:3.12-slim
 
 WORKDIR /app
 COPY --from=builder /app /app
+RUN /app/.venv/bin/pyrsistencesniper --update-lolbins
 
 ENTRYPOINT ["/app/.venv/bin/pyrsistencesniper"]

@@ -1,1 +1,1 @@
-from __future__ import annotations
+"""Tests of the persistence checks, by operating system."""

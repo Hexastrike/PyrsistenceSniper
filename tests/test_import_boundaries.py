@@ -1,209 +1,205 @@
-"""Enforcement tests for the package's layered import boundaries."""
+"""Enforcement tests for the package's import boundaries, read from its source."""
 
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+import functools
 from pathlib import Path
 
-_PACKAGE_ROOT = Path("pyrsistencesniper")
+import pytest
 
-# Lower layer number = lower in the stack; a module may import layers <= its own.
-LAYERS: dict[str, int] = {
-    "config": 0,
-    "data": 0,
-    "core": 1,
-    "detection": 2,
-    "plugins": 2,
-    "timeline": 2,
-    "output": 3,
-    "ui": 3,
+_PACKAGE = "pyrsistencesniper"
+_PACKAGE_ROOT = Path(__file__).resolve().parent.parent / _PACKAGE
+
+# What each top-level unit of the package may import besides itself. The core
+# knows no operating system, each platform builds on the core (Linux also on
+# the shared POSIX support), the checks build on their platform, detection ties
+# platforms and checks together, and the CLI sits on top. The empty name is the
+# package root, which holds the version alone and which any unit may import.
+_MAY_IMPORT: dict[str, frozenset[str]] = {
+    "": frozenset(),
+    "__main__": frozenset({"cli"}),
+    "cli": frozenset({"core", "detection", "output", "plugins", "ui"}),
+    "core": frozenset(),
+    "posix": frozenset({"core"}),
+    "windows": frozenset({"core"}),
+    "linux": frozenset({"core", "posix"}),
+    "plugins": frozenset({"core", "posix", "windows", "linux"}),
+    "detection": frozenset({"core", "plugins", "windows", "linux"}),
+    "output": frozenset({"core"}),
+    "ui": frozenset(),
 }
 
-# Entries are (source_file_relative, target_module).
-_ALLOWED_UPWARD_IMPORTS: set[tuple[str, str]] = set()
+# Packages holding one operating system's support, each with a check tree of
+# the same name under plugins/.
+_PLATFORMS = ("windows", "linux")
+# Platforms that also build on the support shared by the POSIX systems.
+_POSIX_PLATFORMS = ("linux",)
+
+_PLATFORMS_MODULE = f"{_PACKAGE}.detection.platforms"
 
 
-def _extract_imports(filepath: Path) -> list[str]:
-    """Parse a .py file and return all pyrsistencesniper.* import targets."""
-    source = filepath.read_text(encoding="utf-8")
-    try:
-        tree = ast.parse(source, filename=str(filepath))
-    except SyntaxError:
-        return []
+def _module_name(py_file: Path) -> str:
+    """Return the dotted module name of a package source file."""
+    parts = py_file.relative_to(_PACKAGE_ROOT).with_suffix("").parts
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join((_PACKAGE, *parts))
 
-    targets: list[str] = []
+
+def _is_module(name: str) -> bool:
+    """Report whether a dotted name is a module or package of the source tree."""
+    path = _PACKAGE_ROOT.joinpath(*name.split(".")[1:])
+    return (
+        path.with_name(f"{path.name}.py").is_file() or (path / "__init__.py").is_file()
+    )
+
+
+def _within(module: str, package: str) -> bool:
+    """Report whether a module is the named package or lies below it."""
+    return module == package or module.startswith(f"{package}.")
+
+
+def _imports(py_file: Path) -> set[str]:
+    """Return the package modules a source file imports, by absolute name."""
+    # A file that does not parse raises here and fails the test that asked,
+    # because an empty answer would pass the module as importing nothing.
+    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    module = _module_name(py_file)
+    package = module if py_file.name == "__init__.py" else module.rpartition(".")[0]
+    imported: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            if node.module.startswith("pyrsistencesniper"):
-                targets.append(node.module)
-        elif isinstance(node, ast.Import):
-            targets.extend(
-                alias.name
-                for alias in node.names
-                if alias.name.startswith("pyrsistencesniper")
-            )
-    return targets
-
-
-def _get_layer(module_path: str) -> tuple[str, int] | None:
-    """Return (subpackage_name, layer_level) for a pyrsistencesniper module."""
-    parts = module_path.split(".")
-    if len(parts) < 2:
-        return None
-    subpackage = parts[1]
-    level = LAYERS.get(subpackage)
-    if level is None:
-        return None
-    return subpackage, level
-
-
-def _relative_path(filepath: Path) -> str:
-    """Return the path relative to the package root, using forward slashes."""
-    return filepath.relative_to(_PACKAGE_ROOT).as_posix()
-
-
-def _iter_package_modules() -> Iterator[tuple[Path, str]]:
-    """Yield every package source file with its package-relative path."""
-    for py_file in sorted(_PACKAGE_ROOT.rglob("*.py")):
-        yield py_file, _relative_path(py_file)
-
-
-def _iter_technique_modules() -> Iterator[tuple[Path, str, str]]:
-    """Yield each plugins/T*/ module with its relative path and technique directory."""
-    for py_file, module_path in _iter_package_modules():
-        parts = module_path.split("/")
-        if len(parts) >= 3 and parts[0] == "plugins" and parts[1].startswith("T"):
-            yield py_file, module_path, parts[1]
-
-
-def test_no_upward_imports() -> None:
-    """No module imports from a higher architectural layer."""
-    violations: list[str] = []
-
-    for py_file, module_path in _iter_package_modules():
-        parts = module_path.split("/")
-        if len(parts) < 2:
-            continue
-
-        source_layer = LAYERS.get(parts[0])
-        if source_layer is None:
-            continue
-
-        for target_module in _extract_imports(py_file):
-            target_info = _get_layer(target_module)
-            if target_info is None:
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                anchor = package.split(".")
+                anchor = anchor[: len(anchor) - node.level + 1]
+                base = ".".join([*anchor, *([base] if base else [])])
+            if not _within(base, _PACKAGE):
                 continue
-            _, target_level = target_info
+            imported.add(base)
+            # "from package import name" imports a module when name is one.
+            imported.update(
+                f"{base}.{alias.name}"
+                for alias in node.names
+                if _is_module(f"{base}.{alias.name}")
+            )
+    return {name for name in imported if _within(name, _PACKAGE)}
 
-            if target_level > source_layer:
-                if (module_path, target_module) in _ALLOWED_UPWARD_IMPORTS:
-                    continue
-                violations.append(
-                    f"  {module_path} (layer {source_layer}) imports "
-                    f"{target_module} (layer {target_level})"
-                )
 
-    assert not violations, "Upward imports violate dependency direction:\n" + "\n".join(
-        violations
+@functools.cache
+def _import_graph() -> dict[str, set[str]]:
+    """Return what every module of the package imports from the package."""
+    return {
+        _module_name(py_file): _imports(py_file)
+        for py_file in sorted(_PACKAGE_ROOT.rglob("*.py"))
+    }
+
+
+def _unit(module: str) -> str:
+    """Return the top-level unit a module belongs to, empty for the package root."""
+    return module.split(".")[1] if "." in module else ""
+
+
+def _names_a_platform(module: str) -> bool:
+    """Report whether a module belongs to one system's support or its checks."""
+    if _unit(module) in (*_PLATFORMS, "posix"):
+        return True
+    return any(
+        _within(module, f"{_PACKAGE}.plugins.{platform}") for platform in _PLATFORMS
     )
 
 
-def test_plugins_only_import_from_base() -> None:
-    """Plugins stay swappable only while they depend on base and core alone."""
-    allowed = ("pyrsistencesniper.plugins.base", "pyrsistencesniper.plugins")
-    violations = [
-        f"  {module_path} imports {target_module}"
-        for py_file, module_path, _technique_dir in _iter_technique_modules()
-        for target_module in _extract_imports(py_file)
-        if target_module not in allowed
-        and not target_module.startswith("pyrsistencesniper.core")
-    ]
+def test_scan_reads_the_package_and_resolves_its_imports() -> None:
+    """Every rule below is only as good as the import graph it is checked on."""
+    graph = _import_graph()
 
-    assert not violations, (
-        "Plugin files must import only from plugins.base or plugins:\n"
-        + "\n".join(violations)
+    assert {f"{_PACKAGE}.cli", f"{_PACKAGE}.core.models", f"{_PACKAGE}.plugins"} <= (
+        set(graph)
+    )
+    assert graph[_PLATFORMS_MODULE] == {
+        f"{_PACKAGE}.core.platform",
+        f"{_PACKAGE}.linux.context",
+        f"{_PACKAGE}.windows.context",
+    }
+
+
+def test_every_unit_of_the_package_has_a_rule() -> None:
+    """A new top-level package cannot arrive without saying what it may import."""
+    assert {_unit(module) for module in _import_graph()} == set(_MAY_IMPORT)
+
+
+@pytest.mark.parametrize("unit", sorted(_MAY_IMPORT), ids=lambda unit: unit or "root")
+def test_unit_imports_only_what_the_layering_allows(unit: str) -> None:
+    """The core knows no system, a platform no other platform, the CLI no platform."""
+    allowed = {unit, "", *_MAY_IMPORT[unit]}
+
+    violations = sorted(
+        f"{module} imports {target}"
+        for module, targets in _import_graph().items()
+        if _unit(module) == unit
+        for target in targets
+        if _unit(target) not in allowed
     )
 
+    assert violations == []
 
-def test_no_cross_plugin_imports() -> None:
-    """No plugin T* module imports from another plugin T* module."""
+
+def test_platforms_are_named_in_detection_platforms_and_nowhere_above() -> None:
+    """The pipeline and the CLI learn of a system through detection/platforms.py."""
+    violations = sorted(
+        f"{module} imports {target}"
+        for module, targets in _import_graph().items()
+        if _unit(module) in {"detection", "cli", "__main__"}
+        and module != _PLATFORMS_MODULE
+        for target in targets
+        if _names_a_platform(target)
+    )
+
+    assert violations == []
+
+
+def test_plugin_modules_import_only_their_own_platform_and_folder() -> None:
+    """A check builds on the core, its platform, its base and its own folder alone."""
     violations: list[str] = []
-
-    for py_file, module_path, source_technique in _iter_technique_modules():
-        for target_module in _extract_imports(py_file):
-            target_parts = target_module.split(".")
-            if (
-                len(target_parts) >= 3
-                and target_parts[1] == "plugins"
-                and target_parts[2].startswith("T")
-                and target_parts[2] != source_technique
-            ):
-                violations.append(
-                    f"  {module_path} imports from {target_module} "
-                    f"(cross-plugin: {source_technique} -> {target_parts[2]})"
-                )
-
-    assert not violations, "Cross-plugin imports are forbidden:\n" + "\n".join(
-        violations
-    )
-
-
-def test_core_registry_is_pure() -> None:
-    """core/registry.py is a pure library: no context/detection/plugin imports."""
-    forbidden_prefixes = (
-        "pyrsistencesniper.core.context",
-        "pyrsistencesniper.core.filesystem",
-        "pyrsistencesniper.detection",
-        "pyrsistencesniper.plugins",
-        "pyrsistencesniper.output",
-        "pyrsistencesniper.ui",
-    )
-    registry_module = _PACKAGE_ROOT / "core" / "registry.py"
-    violations = [
-        f"  {_relative_path(registry_module)} imports {target}"
-        for target in _extract_imports(registry_module)
-        if target.startswith(forbidden_prefixes)
-    ]
-    assert not violations, "core/registry.py must stay a pure library:\n" + "\n".join(
-        violations
-    )
-
-
-def test_no_references_to_removed_modules() -> None:
-    """No module may reference a package path retired by the flattening."""
-    retired = (
-        "pyrsistencesniper.core.image",
-        "pyrsistencesniper.core.registry.helper",
-        "pyrsistencesniper.core.registry.node",
-        "pyrsistencesniper.core.windows.paths",
-        "pyrsistencesniper.core.windows.cmdline",
-        "pyrsistencesniper.core.windows.classify",
-    )
-    violations: list[str] = []
-    for py_file, module_path in _iter_package_modules():
-        violations.extend(
-            f"  {module_path} imports {target}"
-            for target in _extract_imports(py_file)
-            if target.startswith(retired)
-        )
-    assert not violations, "References to retired modules:\n" + "\n".join(violations)
-
-
-def test_detection_engine_has_no_plugin_imports() -> None:
-    """detection/ must not import plugins/, except the pipeline orchestrator."""
-    violations: list[str] = []
-    detection_dir = _PACKAGE_ROOT / "detection"
-    for py_file in sorted(detection_dir.rglob("*.py")):
-        module_path = _relative_path(py_file)
-        if module_path == "detection/pipeline.py":
+    for module, targets in _import_graph().items():
+        parts = module.split(".")
+        if _unit(module) != "plugins":
             continue
+        # The framework shared by every system (the registry and the base
+        # class) has no platform and may import the core alone.
+        platform = parts[2] if len(parts) > 2 and parts[2] in _PLATFORMS else ""
+        allowed_packages = [f"{_PACKAGE}.core"]
+        allowed_modules = {_PACKAGE, f"{_PACKAGE}.plugins", f"{_PACKAGE}.plugins.base"}
+        if platform:
+            checks = f"{_PACKAGE}.plugins.{platform}"
+            allowed_packages.append(f"{_PACKAGE}.{platform}")
+            allowed_modules.update({checks, f"{checks}.base"})
+            if platform in _POSIX_PLATFORMS:
+                allowed_packages.append(f"{_PACKAGE}.posix")
+            # Checks of one technique folder may share what they have in common.
+            if len(parts) > 4:
+                allowed_packages.append(".".join(parts[:4]))
         violations.extend(
-            f"  {module_path} imports {target}"
-            for target in _extract_imports(py_file)
-            if target.startswith("pyrsistencesniper.plugins")
+            f"{module} imports {target}"
+            for target in sorted(targets)
+            if target not in allowed_modules
+            and not any(_within(target, package) for package in allowed_packages)
         )
-    assert not violations, (
-        "detection/ must not import plugins/ "
-        "(prevents detection.engine ↔ plugins.base cycle):\n" + "\n".join(violations)
+
+    assert violations == []
+
+
+def test_windows_registry_reader_knows_neither_the_image_nor_the_scan() -> None:
+    """windows/registry.py reads hives; mapping paths and scanning build on it."""
+    above = (f"{_PACKAGE}.windows.context", f"{_PACKAGE}.windows.filesystem")
+
+    violations = sorted(
+        target
+        for target in _import_graph()[f"{_PACKAGE}.windows.registry"]
+        if any(_within(target, module) for module in above)
     )
+
+    assert violations == []

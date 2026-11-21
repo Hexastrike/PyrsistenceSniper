@@ -2,17 +2,69 @@
 
 from __future__ import annotations
 
-from typing import IO, Any
+from typing import IO
 
-from pyrsistencesniper.core.models import (
-    CheckFailure,
-    Finding,
-    HiveRecord,
-    ScanReport,
-)
-from pyrsistencesniper.output.base import OutputBase
+from pyrsistencesniper.core.models import ChangeEvidence, Finding, ScanReport
+from pyrsistencesniper.output.rows import COLUMNS, finding_row, flags
 
 _RULE = "!" * 60
+_GROUP_RULE = "=" * 60
+
+# Shown for every finding, in this order; the optional ones only when set.
+_FIELDS = (
+    "hostname",
+    "path",
+    "value",
+    "description",
+    "access_gained",
+    "severity",
+    "check_id",
+    "sha256",
+    "signer",
+)
+_OPTIONAL_FIELDS = frozenset({"hostname", "sha256", "signer"})
+_UNDATED = frozenset({"", ChangeEvidence.NOT_RUN.value})
+
+
+def write(report: ScanReport, out: IO[str]) -> None:
+    """Write a report as grouped, human-readable text."""
+    _write_lost_sources(report, out)
+    _write_failures(report, out)
+    if not report.findings:
+        out.write("No findings.\n")
+        return
+
+    grouped: dict[str, list[Finding]] = {}
+    for finding in report.findings:
+        grouped.setdefault(f"[{finding.mitre_id}] {finding.technique}", []).append(
+            finding
+        )
+    for technique, findings in sorted(grouped.items()):
+        out.write(f"\n{_GROUP_RULE}\n{technique} ({len(findings)} finding(s))\n")
+        out.write(f"{_GROUP_RULE}\n")
+        for finding in findings:
+            _write_finding(finding, out)
+    out.write(f"Total: {len(report.findings)} finding(s)\n")
+
+
+def _write_finding(finding: Finding, out: IO[str]) -> None:
+    """Write one finding as labelled lines followed by a blank line."""
+    row = finding_row(finding)
+    for name in _FIELDS:
+        if row[name] or name not in _OPTIONAL_FIELDS:
+            out.write(f"{COLUMNS[name]}: {row[name]}\n")
+    if row["last_change"]:
+        out.write(
+            f"{COLUMNS['last_change']}: {row['last_change']} ({row['change_source']})\n"
+        )
+    elif row["change_evidence"] not in _UNDATED:
+        out.write(f"{COLUMNS['change_evidence']}: {row['change_evidence']}\n")
+    flag_names = flags(finding)
+    if flag_names:
+        out.write(f"Flags: {flag_names}\n")
+    if row["references"]:
+        out.write(f"{COLUMNS['references']}: {row['references']}\n")
+    out.write("\n")
 
 
 def _write_incomplete_banner(out: IO[str], headline: str) -> None:
@@ -20,93 +72,35 @@ def _write_incomplete_banner(out: IO[str], headline: str) -> None:
     out.write(f"\n{_RULE}\n{headline}\n{_RULE}\n")
 
 
-class ConsoleOutput(OutputBase):
-    """Renders findings as grouped, human-readable text to a stream."""
+def _write_lost_sources(report: ScanReport, out: IO[str]) -> None:
+    """Warn before the findings about sources that were never read."""
+    lost = report.lost_sources
+    if not lost:
+        return
+    _write_incomplete_banner(
+        out, f"SCAN INCOMPLETE: {len(lost)} source(s) were not read"
+    )
+    for record in lost:
+        out.write(f"{record.label}: {record.status.value}\n")
+        if record.error:
+            out.write(f"  {record.error}\n")
+    out.write(
+        "Checks reading these sources produced nothing, "
+        "so their findings are missing.\n"
+    )
 
-    def _write(self, report: ScanReport, out: IO[Any]) -> None:
-        self._write_scan_integrity(out, report.inventory)
-        self._write_failed_checks(out, report.failures)
-        if not report.findings:
-            out.write("No findings.\n")
-            return
 
-        grouped: dict[str, list[Finding]] = {}
-        for finding in report.findings:
-            key = f"[{finding.mitre_id}] {finding.technique}"
-            grouped.setdefault(key, []).append(finding)
-
-        field_labels = Finding.FIELDS
-        total = 0
-        for technique, items in sorted(grouped.items()):
-            out.write(f"\n{'=' * 60}\n")
-            out.write(f"{technique} ({len(items)} finding(s))\n")
-            out.write(f"{'=' * 60}\n")
-            for finding in items:
-                row = self.result_to_dict(finding)
-                if row["hostname"]:
-                    out.write(f"{field_labels['hostname']}: {row['hostname']}\n")
-                out.write(f"{field_labels['path']}: {row['path']}\n")
-                out.write(f"{field_labels['value']}: {row['value']}\n")
-                out.write(f"{field_labels['description']}: {row['description']}\n")
-                out.write(f"{field_labels['access_gained']}: {row['access_gained']}\n")
-                out.write(f"{field_labels['severity']}: {row['severity']}\n")
-                out.write(f"{field_labels['check_id']}: {row['check_id']}\n")
-                if row["sha256"]:
-                    out.write(f"{field_labels['sha256']}: {row['sha256']}\n")
-                if row["signer"]:
-                    out.write(f"{field_labels['signer']}: {row['signer']}\n")
-                if row["last_change"]:
-                    out.write(
-                        f"{field_labels['last_change']}: {row['last_change']}"
-                        f" ({row['change_source']})\n"
-                    )
-                elif row["change_evidence"] not in ("", "NOT_RUN"):
-                    out.write(
-                        f"{field_labels['change_evidence']}: {row['change_evidence']}\n"
-                    )
-                flags_str = self.build_flags(row)
-                if flags_str:
-                    out.write(f"Flags: {flags_str}\n")
-                if row["references"]:
-                    out.write(f"{field_labels['references']}: {row['references']}\n")
-                out.write("\n")
-                total += 1
-
-        out.write(f"Total: {total} finding(s)\n")
-
-    def _write_scan_integrity(
-        self, out: IO[str], inventory: tuple[HiveRecord, ...]
-    ) -> None:
-        """Warn before the findings about hives that were never read."""
-        unreadable = self.unreadable_hives(inventory)
-        if not unreadable:
-            return
-        _write_incomplete_banner(
-            out, f"SCAN INCOMPLETE: {len(unreadable)} hive(s) were not read"
-        )
-        for record in unreadable:
-            owner = f" [{record.owner}]" if record.owner else ""
-            out.write(f"{record.name}{owner}: {record.status.value}\n")
-            if record.error:
-                out.write(f"  {record.error}\n")
-        out.write(
-            "Checks reading these hives produced nothing, "
-            "which is not the same as finding nothing.\n"
-        )
-
-    @staticmethod
-    def _write_failed_checks(out: IO[str], failures: tuple[CheckFailure, ...]) -> None:
-        """Name every check and artifact that produced nothing because it failed."""
-        if not failures:
-            return
-        _write_incomplete_banner(
-            out,
-            f"SCAN INCOMPLETE: {len(failures)} check(s) or artifact(s) "
-            "produced nothing",
-        )
-        for failure in failures:
-            out.write(f"{failure.label}: {failure.error}\n")
-        out.write(
-            "These produced nothing because they failed, "
-            "which is not the same as finding nothing.\n"
-        )
+def _write_failures(report: ScanReport, out: IO[str]) -> None:
+    """Name every check and artifact that produced nothing because it failed."""
+    if not report.failures:
+        return
+    _write_incomplete_banner(
+        out,
+        f"SCAN INCOMPLETE: {len(report.failures)} check(s) or artifact(s) "
+        "produced nothing",
+    )
+    for failure in report.failures:
+        out.write(f"{failure.label}: {failure.error}\n")
+    out.write(
+        "These produced nothing because they failed, so their findings are missing.\n"
+    )

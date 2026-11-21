@@ -1,4 +1,4 @@
-"""Offline Windows persistence detection for mounted images and triage collections."""
+"""Offline Windows and Linux persistence detection for images and collections."""
 
 from __future__ import annotations
 

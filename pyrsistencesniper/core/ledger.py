@@ -11,13 +11,16 @@ from pyrsistencesniper.core.models import CheckFailure
 logger = logging.getLogger(__name__)
 
 # One scan's lost coverage, so a report can tell "found nothing here" from
-# "could not look here". build_context() resets it, and that reset is what
-# scopes it to a scan: nothing an earlier scan lost can leak into the next
-# report.
+# "could not look here". Whoever starts a scan calls reset() first, and that
+# call is what scopes the ledger to the scan: nothing an earlier one lost can
+# leak into the next report.
 _skipped: dict[str, str] = {}
 _check_failures: dict[str, CheckFailure] = {}
-_partial_reads: dict[str, str] = {}
+_partial_reads: dict[str, CheckFailure] = {}
 _artifact_failures: dict[str, CheckFailure] = {}
+
+# A reason is shown on one report line, and an image can make it any length.
+_MAX_REASON_CHARS = 300
 
 
 def reset() -> None:
@@ -27,10 +30,14 @@ def reset() -> None:
 
 
 def describe_failure(reason: BaseException | str) -> str:
-    """Render a failure as the single line a report can carry."""
+    """Render a failure as the single bounded line a report can carry."""
     if isinstance(reason, BaseException):
-        return f"{type(reason).__name__}: {reason}"
-    return str(reason)
+        text = f"{type(reason).__name__}: {reason}"
+    else:
+        text = str(reason)
+    if len(text) <= _MAX_REASON_CHARS:
+        return text
+    return f"{text[:_MAX_REASON_CHARS]} ... ({len(text)} characters)"
 
 
 def record_skip(path: Path, error: OSError) -> None:
@@ -45,29 +52,25 @@ def skipped_paths() -> dict[str, str]:
 
 def record_check_failure(check_id: str, reason: BaseException | str) -> None:
     """Note a check or plugin module that raised and so produced nothing."""
-    _check_failures[check_id] = CheckFailure(
-        check_id=check_id, error=describe_failure(reason)
+    _check_failures.setdefault(
+        check_id, CheckFailure(check_id=check_id, error=describe_failure(reason))
     )
 
 
-def record_partial_read(key_name: str, reason: BaseException | str) -> bool:
-    """Note a registry key read only in part, reporting False when already noted."""
-    if key_name in _partial_reads:
-        return False
-    _partial_reads[key_name] = describe_failure(reason)
-    return True
-
-
-def partial_reads() -> dict[str, str]:
-    """Return the registry keys that could only be read in part, mapped to why."""
-    return dict(_partial_reads)
+def record_partial_read(source: str, reason: BaseException | str) -> None:
+    """Note a named evidence source that could only be read in part."""
+    if source in _partial_reads:
+        return
+    failure = CheckFailure(artifact=source, error=describe_failure(reason))
+    _partial_reads[source] = failure
+    logger.warning("%s could only be read in part: %s", source, failure.error)
 
 
 def record_artifact_failure(
     check_id: str, artifact: Path | str, reason: BaseException | str
 ) -> None:
     """Note an artifact that exists but would not parse, so its silence is reported."""
-    # An artifact the image never held is a real negative, not coverage the scan lost.
+    # An artifact the image never held is a real negative and is left unrecorded.
     if isinstance(reason, OSError) and reason.errno in (errno.ENOENT, errno.ENOTDIR):
         return
     failure = CheckFailure(
@@ -81,15 +84,10 @@ def record_artifact_failure(
     )
 
 
-def artifact_failures() -> tuple[CheckFailure, ...]:
-    """Return the artifacts a check found but could not parse, as coverage it lost."""
-    return tuple(_artifact_failures[label] for label in sorted(_artifact_failures))
-
-
 def failures() -> tuple[CheckFailure, ...]:
-    """Return everything that produced nothing: checks, then keys, then artifacts."""
-    keys = tuple(
-        CheckFailure(artifact=f"registry key {key_name}", error=error)
-        for key_name, error in sorted(_partial_reads.items())
+    """Return everything that produced nothing: checks, then sources, then artifacts."""
+    return (
+        *_check_failures.values(),
+        *(_partial_reads[source] for source in sorted(_partial_reads)),
+        *(_artifact_failures[label] for label in sorted(_artifact_failures)),
     )
-    return (*_check_failures.values(), *keys, *artifact_failures())

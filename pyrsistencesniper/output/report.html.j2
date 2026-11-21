@@ -40,7 +40,7 @@ a:hover { text-decoration: underline; }
 }
 .controls input[type="text"]:focus { outline: none; border-color: var(--accent-soft); }
 .controls input[type="text"]::placeholder { color: #888888; }
-/* Attached to <body>, not to its header: the table wrapper scrolls and would clip it. */
+/* Attached to <body> because the table wrapper scrolls and would clip it. */
 .filter-menu {
   display: none; position: fixed; z-index: 950;
   background: #111111; border: 1px solid #333333;
@@ -199,7 +199,7 @@ tr.detail-row:hover td { background: #050505; }
 <div class="report-header">
   <div class="brand">
     <span class="brand-name">PyrsistenceSniper</span>
-    <span class="brand-tag">Offline Windows Persistence Detection</span>
+    <span class="brand-tag">Offline Windows and Linux Persistence Detection</span>
   </div>
   <div class="timestamp" id="gen-time"></div>
 </div>
@@ -246,7 +246,7 @@ tr.detail-row:hover td { background: #050505; }
 <script>
 (function(){
 "use strict";
-var DATA={{ results|tojson }};
+var DATA={{ rows|tojson }};
 var FIELDS={{ fieldnames|tojson }};
 var LABELS={{ labels|tojson }};
 var COLUMN_HELP={{ column_help|tojson }};

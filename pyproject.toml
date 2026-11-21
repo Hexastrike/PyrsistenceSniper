@@ -1,7 +1,7 @@
 [project]
 name = "pyrsistencesniper"
 version = "0.10.0"
-description = "Offline Windows Persistence Detection"
+description = "Offline Windows and Linux Persistence Detection"
 authors = [
     {name = "Maurice Fielenbach", email = "info@hexastrike.com"}
 ]
@@ -14,6 +14,7 @@ keywords = [
     "incident-response",
     "persistence",
     "windows",
+    "linux",
     "registry",
     "threat-hunting",
     "security",
@@ -89,7 +90,7 @@ select = [
     "PTH",  # flake8-use-pathlib
 ]
 ignore = [
-    "PLR0913",  # too many arguments, legitimate for AnalysisContext, plugin helpers
+    "PLR0913",  # too many arguments, legitimate for WindowsContext, plugin helpers
     "PLR0917",  # too many positional arguments, same rationale as PLR0913
 ]
 
