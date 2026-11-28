@@ -865,9 +865,10 @@ def test_below_a_folder_that_refuses_its_listing_only_a_stored_spelling_is_found
 def test_a_folder_without_the_right_to_list_it_leaves_another_case_unknown(
     tmp_path: Path,
 ) -> None:
-    """With traverse rights alone, a name cased unlike the stored one is unknown."""
+    """With traverse rights alone, another case is unknown where the host keeps case."""
     root = tmp_path.resolve()
     _plant_cmd(root)
+    host_folds_case = (root / "WINDOWS" / "SYSTEM32" / "CMD.EXE").exists()
     windows = root / "Windows"
     mode = windows.stat().st_mode
     windows.chmod(_TRAVERSE_ONLY_MODE)
@@ -875,7 +876,9 @@ def test_a_folder_without_the_right_to_list_it_leaves_another_case_unknown(
         image = WindowsImage(root)
 
         assert image.exists(_CMD) is True
-        assert image.exists(r"C:\WINDOWS\SYSTEM32\CMD.EXE") is None
+        assert image.exists(r"C:\WINDOWS\SYSTEM32\CMD.EXE") is (
+            True if host_folds_case else None
+        )
         assert image.exists(r"C:\Windows\Missing.exe") is None
         assert list(ledger.skipped_paths()) == [str(windows)]
     finally:
