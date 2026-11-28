@@ -10,14 +10,10 @@ import pytest
 
 _PACKAGE = "pyrsistencesniper"
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent / _PACKAGE
+_ROOT_UNIT = ""
 
-# What each top-level unit of the package may import besides itself. The core
-# knows no operating system, each platform builds on the core (Linux also on
-# the shared POSIX support), the checks build on their platform, detection ties
-# platforms and checks together, and the CLI sits on top. The empty name is the
-# package root, which holds the version alone and which any unit may import.
 _MAY_IMPORT: dict[str, frozenset[str]] = {
-    "": frozenset(),
+    _ROOT_UNIT: frozenset(),
     "__main__": frozenset({"cli"}),
     "cli": frozenset({"core", "detection", "output", "plugins", "ui"}),
     "core": frozenset(),
@@ -30,10 +26,7 @@ _MAY_IMPORT: dict[str, frozenset[str]] = {
     "ui": frozenset(),
 }
 
-# Packages holding one operating system's support, each with a check tree of
-# the same name under plugins/.
 _PLATFORMS = ("windows", "linux")
-# Platforms that also build on the support shared by the POSIX systems.
 _POSIX_PLATFORMS = ("linux",)
 
 _PLATFORMS_MODULE = f"{_PACKAGE}.detection.platforms"
@@ -61,9 +54,7 @@ def _within(module: str, package: str) -> bool:
 
 
 def _imports(py_file: Path) -> set[str]:
-    """Return the package modules a source file imports, by absolute name."""
-    # A file that does not parse raises here and fails the test that asked,
-    # because an empty answer would pass the module as importing nothing.
+    """Return the package modules a source file imports, raising on a syntax error."""
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
     module = _module_name(py_file)
     package = module if py_file.name == "__init__.py" else module.rpartition(".")[0]
@@ -80,7 +71,6 @@ def _imports(py_file: Path) -> set[str]:
             if not _within(base, _PACKAGE):
                 continue
             imported.add(base)
-            # "from package import name" imports a module when name is one.
             imported.update(
                 f"{base}.{alias.name}"
                 for alias in node.names
@@ -100,7 +90,7 @@ def _import_graph() -> dict[str, set[str]]:
 
 def _unit(module: str) -> str:
     """Return the top-level unit a module belongs to, empty for the package root."""
-    return module.split(".")[1] if "." in module else ""
+    return module.split(".")[1] if "." in module else _ROOT_UNIT
 
 
 def _names_a_platform(module: str) -> bool:
@@ -113,7 +103,7 @@ def _names_a_platform(module: str) -> bool:
 
 
 def test_scan_reads_the_package_and_resolves_its_imports() -> None:
-    """Every rule below is only as good as the import graph it is checked on."""
+    """The import graph holds the package modules and the imports of platforms.py."""
     graph = _import_graph()
 
     assert {f"{_PACKAGE}.cli", f"{_PACKAGE}.core.models", f"{_PACKAGE}.plugins"} <= (
@@ -127,14 +117,14 @@ def test_scan_reads_the_package_and_resolves_its_imports() -> None:
 
 
 def test_every_unit_of_the_package_has_a_rule() -> None:
-    """A new top-level package cannot arrive without saying what it may import."""
+    """Every top-level unit of the package has an entry in the import rules."""
     assert {_unit(module) for module in _import_graph()} == set(_MAY_IMPORT)
 
 
 @pytest.mark.parametrize("unit", sorted(_MAY_IMPORT), ids=lambda unit: unit or "root")
 def test_unit_imports_only_what_the_layering_allows(unit: str) -> None:
     """The core knows no system, a platform no other platform, the CLI no platform."""
-    allowed = {unit, "", *_MAY_IMPORT[unit]}
+    allowed = {unit, _ROOT_UNIT, *_MAY_IMPORT[unit]}
 
     violations = sorted(
         f"{module} imports {target}"
@@ -165,11 +155,9 @@ def test_plugin_modules_import_only_their_own_platform_and_folder() -> None:
     """A check builds on the core, its platform, its base and its own folder alone."""
     violations: list[str] = []
     for module, targets in _import_graph().items():
-        parts = module.split(".")
         if _unit(module) != "plugins":
             continue
-        # The framework shared by every system (the registry and the base
-        # class) has no platform and may import the core alone.
+        parts = module.split(".")
         platform = parts[2] if len(parts) > 2 and parts[2] in _PLATFORMS else ""
         allowed_packages = [f"{_PACKAGE}.core"]
         allowed_modules = {_PACKAGE, f"{_PACKAGE}.plugins", f"{_PACKAGE}.plugins.base"}
@@ -179,9 +167,9 @@ def test_plugin_modules_import_only_their_own_platform_and_folder() -> None:
             allowed_modules.update({checks, f"{checks}.base"})
             if platform in _POSIX_PLATFORMS:
                 allowed_packages.append(f"{_PACKAGE}.posix")
-            # Checks of one technique folder may share what they have in common.
             if len(parts) > 4:
-                allowed_packages.append(".".join(parts[:4]))
+                technique_folder = ".".join(parts[:4])
+                allowed_packages.append(technique_folder)
         violations.extend(
             f"{module} imports {target}"
             for target in sorted(targets)

@@ -1,4 +1,4 @@
-"""Detection for Registry Run Keys."""
+"""Detection for the Run keys and the other lists of programs started at logon."""
 
 from __future__ import annotations
 
@@ -8,19 +8,17 @@ from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
 
-# RunEx and RunOnceEx keep their commands in section subkeys. The values of
-# the key itself hold the title and flags of a progress dialog.
 @register_plugin
 class RunKeys(WindowsPlugin):
-    """Reports the commands of the Run, RunOnce, RunEx, RunOnceEx and policy keys."""
+    """Reports each Run key command, RunOnceEx ones from their sections."""
 
     definition = CheckDefinition(
         id="run_keys",
         technique="Registry Run Keys",
         mitre_id="T1547.001",
         description=(
-            "Run, RunOnce, RunEx and RunOnceEx keys, and the Policies\\Explorer\\Run "
-            "override, start the listed programs at user logon."
+            "The Run, RunOnce and RunOnceEx keys and the Policies\\Explorer\\Run key "
+            "start the programs they list at user logon."
         ),
         targets=(
             RegistryTarget(
@@ -32,11 +30,6 @@ class RunKeys(WindowsPlugin):
                 path=r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
                 scope=HiveScope.BOTH,
                 include_wow64=True,
-            ),
-            RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunEx",
-                scope=HiveScope.BOTH,
-                sections=True,
             ),
             RegistryTarget(
                 path=r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnceEx",

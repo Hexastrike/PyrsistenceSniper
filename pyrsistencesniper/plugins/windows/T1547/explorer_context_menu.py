@@ -1,4 +1,4 @@
-"""Detection for Explorer Context Menu Handlers."""
+"""Detection for the context menu handlers of folders, drives and all files."""
 
 from __future__ import annotations
 
@@ -6,14 +6,9 @@ from pyrsistencesniper.core.models import CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.context import ClassRoot
-from pyrsistencesniper.windows.registry import (
-    MACHINE_CLASS_ROOTS,
-    HiveProtocol,
-    registry_key_join,
-    registry_value_to_str,
-)
+from pyrsistencesniper.windows.registry import registry_key_join, registry_value_to_str
 
-_CTX_MENU_SUBJECTS: tuple[str, ...] = (
+_SUBJECT_CLASSES: tuple[str, ...] = (
     "Directory",
     r"Directory\Background",
     "Folder",
@@ -21,85 +16,68 @@ _CTX_MENU_SUBJECTS: tuple[str, ...] = (
     "AllFilesystemObjects",
     "*",
 )
-_SHELLEX_SUFFIX = r"shellex\ContextMenuHandlers"
-_WOW64_KEY = "Wow6432Node"
-
-_ClassView = tuple[HiveProtocol, str]
 
 
-# A handler subkey names its class in its key name or in its default value.
-# Windows registers its own under the CLSID with a caption as the default. When
-# the two name different things both are reported, so that a harmless default
-# cannot hide the class in the key name, or the other way round.
-def _named_code(handler: str, default_value: object) -> list[str]:
-    """Return the CLSIDs and paths a handler subkey names, its key name first."""
-    named = [handler] if handler.startswith("{") else []
+def _named_classes_and_files(handler_name: str, default_value: object) -> list[str]:
+    """Return the distinct CLSIDs and paths a handler names, its key name first."""
+    named = [handler_name] if handler_name.startswith("{") else []
     default = registry_value_to_str(default_value) or ""
-    names_code = default.startswith("{") or "\\" in default
-    if names_code and default.casefold() != handler.casefold():
+    names_class_or_file = default.startswith("{") or "\\" in default
+    if names_class_or_file and default.casefold() != handler_name.casefold():
         named.append(default)
     return named
 
 
 @register_plugin
 class ExplorerContextMenu(WindowsPlugin):
-    """Reports the DLL or CLSID behind every Explorer context menu handler."""
+    """Reports each DLL behind a context menu handler, per view, else what it names."""
 
     definition = CheckDefinition(
         id="explorer_context_menu",
         technique="Explorer Context Menu Handlers",
         mitre_id="T1547.001",
         description=(
-            "ContextMenuHandlers are COM DLLs Explorer loads on right-click. A handler "
-            "registered in a user's UsrClass.dat wins over the machine-wide "
-            "SOFTWARE\\Classes entry and needs no administrator rights."
+            "ContextMenuHandlers are COM DLLs loaded on right-click: in Explorer from "
+            "the native view of the class registration, and in 32-bit programs such "
+            "as their file dialogs from the Wow6432Node view. A handler registered in "
+            "a user's UsrClass.dat wins over the machine-wide SOFTWARE\\Classes entry "
+            "and needs no administrator rights."
         ),
     )
 
     def run(self) -> list[Finding]:
         """Report the handlers of the machine class root, then of each user's own."""
-        software = self.context.machine_hive("SOFTWARE")
-        machine_views: list[_ClassView] = (
-            []
-            if software is None
-            else [(software, class_root) for class_root in MACHINE_CLASS_ROOTS]
-        )
         findings: list[Finding] = []
         for class_root in self.context.class_roots():
-            # A user's handler may name a class only that user registered, so
-            # the user's own views are asked before the machine's.
-            own_views: list[_ClassView] = (
-                [(class_root.hive, ""), (class_root.hive, _WOW64_KEY)]
-                if class_root.username
-                else []
-            )
-            findings.extend(
-                self._handler_findings(class_root, [*own_views, *machine_views])
-            )
+            for subject in _SUBJECT_CLASSES:
+                findings.extend(self._handler_findings(class_root, subject))
         return findings
 
-    def _handler_findings(
-        self, class_root: ClassRoot, class_views: list[_ClassView]
-    ) -> list[Finding]:
-        """Report every handler one class root registers for the Explorer subjects."""
+    def _handler_findings(self, class_root: ClassRoot, subject: str) -> list[Finding]:
+        """Report each server of the handlers a class root registers for one subject."""
+        handlers_key = registry_key_join(subject, r"shellex\ContextMenuHandlers")
+        handlers = self.registry.open_key(
+            class_root.hive, registry_key_join(class_root.key_path, handlers_key)
+        )
+        if handlers is None:
+            return []
+        handlers_path = registry_key_join(class_root.canonical_path, handlers_key)
         findings: list[Finding] = []
-        for subject in _CTX_MENU_SUBJECTS:
-            handlers = self.registry.open_key(
-                class_root.hive,
-                registry_key_join(class_root.key_path, subject, _SHELLEX_SUFFIX),
-            )
-            if handlers is None:
-                continue
-            for handler, node in handlers.children():
-                path = registry_key_join(
-                    class_root.canonical_path, subject, _SHELLEX_SUFFIX, handler
-                )
+        for handler_name, handler in handlers.children():
+            path = registry_key_join(handlers_path, handler_name)
+            default_value = handler.get("(Default)")
+            for named in _named_classes_and_files(handler_name, default_value):
                 findings.extend(
-                    self.make_finding(
-                        path=path,
-                        value=self.registry.inproc_server(named, class_views) or named,
-                        access=class_root.access,
-                    )
-                    for named in _named_code(handler, node.get("(Default)"))
+                    self.make_finding(path=path, value=server, access=class_root.access)
+                    for server in self._servers(class_root, named)
                 )
         return findings
+
+    def _servers(self, class_root: ClassRoot, named: str) -> list[str]:
+        """Return the distinct DLLs a class loads across both views, else the name."""
+        servers: dict[str, str] = {}
+        for view, wow64 in ((class_root, False), (class_root.wow64_view(), True)):
+            server = self.context.view_inproc_server(view, named, wow64)
+            if server:
+                servers.setdefault(server.casefold(), server)
+        return list(servers.values()) or [named]

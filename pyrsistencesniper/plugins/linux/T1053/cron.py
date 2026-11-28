@@ -8,20 +8,24 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.linux.base import LinuxPlugin
 from pyrsistencesniper.posix.cron import parse_crontab
 
-_SYSTEM_TABLE = "/etc/crontab"
-_SYSTEM_TABLE_DIRECTORY = "/etc/cron.d"
-
-# Where each cron implementation keeps the tables users install with crontab(1):
-# Debian, Red Hat, SUSE and Alpine in turn. The Red Hat directory is the parent
-# of the other two, so only the files directly inside it are tables.
 _USER_TABLE_DIRECTORIES = (
     "/var/spool/cron/crontabs",
     "/var/spool/cron",
     "/var/spool/cron/tabs",
     "/etc/crontabs",
 )
-
-# A crontab is a short text file, so one past this size is refused.
+_PERIODIC_DIRECTORIES = (
+    "/etc/cron.hourly",
+    "/etc/cron.daily",
+    "/etc/cron.weekly",
+    "/etc/cron.monthly",
+    "/etc/cron.yearly",
+    "/etc/periodic/15min",
+    "/etc/periodic/hourly",
+    "/etc/periodic/daily",
+    "/etc/periodic/weekly",
+    "/etc/periodic/monthly",
+)
 _MAX_TABLE_BYTES = 1 << 20
 
 
@@ -29,16 +33,14 @@ class _CronTableCheck(LinuxPlugin):
     """Shared reading of one crontab into a finding per scheduled command."""
 
     def _table_findings(self, table: str, owner: str = "") -> list[Finding]:
-        """Report each command of a table, run as its owner or as the line says."""
-        # The schedule is part of the reported path: it tells a job that runs at
-        # every boot from a daily one, and keeps two lines that run the same
-        # command at different times apart.
+        """Report each command of a table, labelled with its schedule, as its user."""
         text = self._read_text(table, _MAX_TABLE_BYTES)
         return [
             self.make_finding(
                 path=f"{table} [{entry.schedule}]",
                 value=entry.command,
                 access=self.context.access_of(owner or entry.user),
+                command=entry.shell_command,
                 time_evidence=(FileWriteTime(path=table),),
             )
             for entry in parse_crontab(text, has_user_field=not owner)
@@ -61,10 +63,9 @@ class CronSystemTable(_CronTableCheck):
 
     def run(self) -> list[Finding]:
         """Report every scheduled command with the account it runs as."""
-        tables = [_SYSTEM_TABLE]
+        tables = ["/etc/crontab"]
         tables.extend(
-            f"{_SYSTEM_TABLE_DIRECTORY}/{name}"
-            for name in self.filesystem.list_names(_SYSTEM_TABLE_DIRECTORY)
+            f"/etc/cron.d/{name}" for name in self.filesystem.list_names("/etc/cron.d")
         )
         return [finding for table in tables for finding in self._table_findings(table)]
 
@@ -84,9 +85,7 @@ class CronUserTable(_CronTableCheck):
     )
 
     def run(self) -> list[Finding]:
-        """Report every command in every user's own table."""
-        # On Alpine one spool directory is a link to another, so the same table
-        # is reachable twice; it is reported once, under the first path found.
+        """Report every command of each user's table, once for a table reached twice."""
         findings: list[Finding] = []
         reported: set[str] = set()
         for directory in _USER_TABLE_DIRECTORIES:
@@ -109,23 +108,8 @@ class CronPeriodicScript(LinuxPlugin):
         technique="Cron Periodic Script",
         mitre_id="T1053.003",
         description=(
-            "Every executable in the hourly, daily, weekly and monthly cron "
-            "directories is run as root by run-parts on that interval."
+            "Every executable in a periodic cron directory such as /etc/cron.daily "
+            "is run as root by run-parts on the interval the directory names."
         ),
-        targets=(
-            FileTarget(
-                paths=(
-                    "/etc/cron.hourly",
-                    "/etc/cron.daily",
-                    "/etc/cron.weekly",
-                    "/etc/cron.monthly",
-                    "/etc/cron.yearly",
-                    "/etc/periodic/15min",
-                    "/etc/periodic/hourly",
-                    "/etc/periodic/daily",
-                    "/etc/periodic/weekly",
-                    "/etc/periodic/monthly",
-                ),
-            ),
-        ),
+        targets=(FileTarget(paths=_PERIODIC_DIRECTORIES),),
     )

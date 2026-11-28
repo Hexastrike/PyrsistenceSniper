@@ -15,13 +15,19 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _MACHINE_KEY = r"Microsoft\.NETFramework"
-_REDIRECTED_KEY = r"Wow6432Node\Microsoft\.NETFramework"
-_USER_KEY = r"SOFTWARE\Microsoft\.NETFramework"
+_REDIRECTED_KEY = rf"Wow6432Node\{_MACHINE_KEY}"
+_USER_KEY = rf"SOFTWARE\{_MACHINE_KEY}"
 
+_PROFILER_CLASS = "{evil-clsid}"
+_PROFILER_DLL = r"C:\evil_profiler.dll"
+_PROFILER_DLL_32 = r"C:\evil_profiler32.dll"
+_PROFILER_DLL_64 = r"C:\evil_profiler64.dll"
 _PROFILER_VALUES: dict[str, object] = {
     "COR_ENABLE_PROFILING": 1,
-    "COR_PROFILER_PATH": r"C:\evil_profiler.dll",
-    "COR_PROFILER": "{evil-clsid}",
+    "COR_PROFILER_PATH": _PROFILER_DLL,
+    "COR_PROFILER_PATH_32": _PROFILER_DLL_32,
+    "COR_PROFILER_PATH_64": _PROFILER_DLL_64,
+    "COR_PROFILER": _PROFILER_CLASS,
     "InstallRoot": r"C:\Windows\Microsoft.NET\Framework64",
 }
 
@@ -34,21 +40,23 @@ def _rows(findings: list[Finding]) -> list[tuple[str, str, AccessLevel]]:
 
 
 def _profiler_rows(key: str, access: AccessLevel) -> list[tuple[str, str, AccessLevel]]:
-    """Return the three rows the profiler values of one key are reported as."""
+    """Return the five rows the profiler values of one key are reported as."""
     return [
-        (rf"{key}\COR_PROFILER", "{evil-clsid}", access),
-        (rf"{key}\COR_PROFILER_PATH", r"C:\evil_profiler.dll", access),
+        (rf"{key}\COR_PROFILER", _PROFILER_CLASS, access),
+        (rf"{key}\COR_PROFILER_PATH", _PROFILER_DLL, access),
+        (rf"{key}\COR_PROFILER_PATH_32", _PROFILER_DLL_32, access),
+        (rf"{key}\COR_PROFILER_PATH_64", _PROFILER_DLL_64, access),
         (rf"{key}\COR_ENABLE_PROFILING", "1", access),
     ]
 
 
 def test_machine_profiler_values_are_reported(tmp_path: Path) -> None:
-    """The three COR_ values of the machine key are rows; InstallRoot is not."""
+    """The five COR_ values of the machine key are rows; InstallRoot is left out."""
     plugin = make_plugin(DotNetFrameworkProfiler, tmp_path)
     setup_keys(plugin, {_MACHINE_KEY: make_node(values=_PROFILER_VALUES)})
 
     assert _rows(plugin.run()) == _profiler_rows(
-        r"HKLM\SOFTWARE\Microsoft\.NETFramework", AccessLevel.SYSTEM
+        rf"HKLM\SOFTWARE\{_MACHINE_KEY}", AccessLevel.SYSTEM
     )
 
 
@@ -58,7 +66,7 @@ def test_wow6432node_profiler_values_are_reported(tmp_path: Path) -> None:
     setup_keys(plugin, {_REDIRECTED_KEY: make_node(values=_PROFILER_VALUES)})
 
     assert _rows(plugin.run()) == _profiler_rows(
-        r"HKLM\SOFTWARE\Wow6432Node\Microsoft\.NETFramework", AccessLevel.SYSTEM
+        rf"HKLM\SOFTWARE\{_REDIRECTED_KEY}", AccessLevel.SYSTEM
     )
 
 
@@ -70,18 +78,18 @@ def test_per_user_profiler_values_are_reported(tmp_path: Path) -> None:
     setup_keys(plugin, {_USER_KEY: make_node(values=_PROFILER_VALUES)})
 
     assert _rows(plugin.run()) == _profiler_rows(
-        r"HKU\alice\SOFTWARE\Microsoft\.NETFramework", AccessLevel.USER
+        rf"HKU\alice\{_USER_KEY}", AccessLevel.USER
     )
 
 
-def test_version_subkey_is_not_a_key_read(tmp_path: Path) -> None:
-    """COR_ values under a version subkey the CLR never consults yield no finding."""
+def test_profiler_values_of_a_version_subkey_yield_no_row(tmp_path: Path) -> None:
+    """COR_ values under a version subkey of the .NETFramework key yield no row."""
     plugin = make_plugin(
         DotNetFrameworkProfiler, tmp_path, user_profiles=make_user_profiles("alice")
     )
     setup_keys(
         plugin,
-        {r"Microsoft\.NETFramework\v4.0.30319": make_node(values=_PROFILER_VALUES)},
+        {rf"{_MACHINE_KEY}\v4.0.30319": make_node(values=_PROFILER_VALUES)},
     )
 
     assert plugin.run() == []

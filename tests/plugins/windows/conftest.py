@@ -7,22 +7,24 @@ from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from unittest.mock import MagicMock
 
+import pyregf
 from pyrsistencesniper.core.profile import DetectionProfile
 from pyrsistencesniper.plugins import PLUGIN_REGISTRY, discover_plugins
-from pyrsistencesniper.plugins.base import PersistencePlugin
+from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.context import WINDOWS, UserProfile, WindowsContext
 from pyrsistencesniper.windows.filesystem import WindowsImage
 from pyrsistencesniper.windows.registry import Registry, RegistryNode
 
+from ...windows.conftest import FakeHive, FakeValue
+
+ACTIVE_CONTROLSET = "ControlSet001"
+
 _USER_HIVE_ROOT = Path("/img/Users")
 
 
-# Parsing the shipped profile costs about 30 ms, and dozens of tests ask for it.
-# A profile is immutable, so every test shares the one loaded here by calling
-# shipped_profile().policy_for("<check id>").
 @functools.cache
 def shipped_profile() -> DetectionProfile:
-    """Return the detection profile shipped for Windows, loaded once per run."""
+    """Return the shipped Windows detection profile, parsed once for every test."""
     return DetectionProfile.load(WINDOWS.default_profile)
 
 
@@ -31,20 +33,46 @@ def make_node(
     values: dict[str, object] | None = None,
     children: dict[str, RegistryNode] | None = None,
 ) -> RegistryNode:
-    """Build a RegistryNode with the given values and children."""
+    """Build a RegistryNode naming subkeys as listed and (Default) the unnamed value."""
     value_map: dict[str, tuple[str, object]] = {}
     for value_name, value_data in (values or {}).items():
-        key = value_name.lower()
-        if key == "(default)":
-            key = ""
-        value_map[key] = (value_name, value_data)
-    # A subkey is named by the key it is listed under, as in a hive, so a test
-    # cannot build a child whose own name disagrees with where it sits.
+        listed_name = "" if value_name.lower() == "(default)" else value_name
+        value_map[listed_name.lower()] = (listed_name, value_data)
     child_map: dict[str, RegistryNode] = {}
     for child_name, child_node in (children or {}).items():
         child_node.name = child_name
         child_map[child_name.lower()] = child_node
     return RegistryNode(name, value_map, child_map)
+
+
+class _StoredValue(FakeValue):
+    """A value whose integer data libregf decodes from the bytes a hive stores."""
+
+    def get_data_as_integer(self) -> int:
+        """Decode the stored bytes in the byte order the declared type names."""
+        big_endian = self.get_type() == pyregf.value_types.INTEGER_32BIT_BIG_ENDIAN
+        return int.from_bytes(self.get_data() or b"", "big" if big_endian else "little")
+
+
+class LiteralDefaultValue(FakeValue):
+    """A named value whose stored name is the text (Default)."""
+
+    def __init__(self, data: object) -> None:
+        """Hold the data under the literal name (Default)."""
+        super().__init__("(Default)", data)
+
+    def get_name(self) -> str:
+        """Return the literal text (Default) as the stored name."""
+        return "(Default)"
+
+
+def stored_data(declared_type: int, stored: bytes) -> object:
+    """Return the data the registry reader yields for a value of these stored bytes."""
+    hive = FakeHive()
+    hive.key("Key").values.append(_StoredValue("Value", stored, declared_type))
+    node = Registry().open_key(hive, "Key")
+    assert node is not None
+    return node.get("Value")
 
 
 def make_user_profiles(*usernames: str) -> list[UserProfile]:
@@ -60,36 +88,6 @@ def make_user_profiles(*usernames: str) -> list[UserProfile]:
     ]
 
 
-# The context is the real one, so a check under test runs the same hive, class
-# root and service helpers it runs in a scan. Only the two calls that would
-# touch a hive file are stand-ins a test wires: where a machine hive lies, and
-# what the registry answers for a hive and a key.
-def make_deps(
-    tmp_path: Path,
-    user_profiles: list[UserProfile] | None = None,
-    standalone: bool = False,
-) -> tuple[WindowsContext, Registry, WindowsImage]:
-    """Create a WindowsContext over tmp_path whose registry reads a test wires."""
-    registry = Registry()
-    registry.open_hive = MagicMock(return_value=None)  # type: ignore[method-assign]
-    registry.open_key = MagicMock(return_value=None)  # type: ignore[method-assign]
-    filesystem = WindowsImage(image_root=tmp_path)
-    context = WindowsContext(
-        root=tmp_path,
-        hives={},
-        user_profiles=user_profiles or [],
-        registry=registry,
-        filesystem=filesystem,
-        hostname_override="TESTHOST",
-        standalone=standalone,
-    )
-    context.active_controlset = "ControlSet001"
-    context.hive_path = MagicMock(  # type: ignore[method-assign]
-        return_value=Path("/fake/hive")
-    )
-    return context, registry, filesystem
-
-
 def make_plugin(
     cls: type,
     tmp_path: Path,
@@ -97,10 +95,21 @@ def make_plugin(
     user_profiles: list[UserProfile] | None = None,
     standalone: bool = False,
 ) -> object:
-    """Instantiate a check over a context whose registry reads a test wires."""
-    context, _registry, _filesystem = make_deps(
-        tmp_path, user_profiles=user_profiles, standalone=standalone
+    """Instantiate a check over a real context whose hive and key reads a test wires."""
+    registry = Registry()
+    registry.open_hive = MagicMock(return_value=None)
+    registry.open_key = MagicMock(return_value=None)
+    context = WindowsContext(
+        root=tmp_path,
+        hives={},
+        user_profiles=user_profiles or [],
+        registry=registry,
+        filesystem=WindowsImage(image_root=tmp_path),
+        hostname_override="TESTHOST",
+        standalone=standalone,
     )
+    context.active_controlset = ACTIVE_CONTROLSET
+    context.hive_path = MagicMock(return_value=Path("/fake/hive"))
     return cls(context=context)
 
 
@@ -109,11 +118,8 @@ def _normalized(key_path: str) -> str:
     return key_path.lower().strip("\\")
 
 
-# A check may read a key directly, reach it from a parent it already holds, or
-# read a parent and walk down. All three find a wired key, so a test states
-# where the data lives and passes whichever route the check takes.
 def key_lookup(keys: dict[str, object]) -> Callable[[object, str], object | None]:
-    """Return a registry read that answers only these key paths and their kin."""
+    """Return a registry read that answers these key paths, read directly or walked."""
     wired = {_normalized(path): (path.strip("\\"), node) for path, node in keys.items()}
 
     def above_wired_keys(wanted: str) -> RegistryNode | None:
@@ -147,7 +153,7 @@ def key_lookup(keys: dict[str, object]) -> Callable[[object, str], object | None
             if ancestor is not None:
                 node = ancestor[1]
                 for name in parts[depth:]:
-                    node = node.child(name) if node is not None else None
+                    node = node.child(name) if isinstance(node, RegistryNode) else None
                 return node
         return above_wired_keys(wanted)
 
@@ -163,8 +169,8 @@ def _named(node: object, name: str) -> RegistryNode:
 
 def setup_keys(plugin: object, keys: dict[str, object]) -> None:
     """Answer only these key paths, so a plugin reading the wrong one gets None."""
-    plugin.registry.open_hive.return_value = MagicMock()  # type: ignore[attr-defined]
-    plugin.registry.open_key.side_effect = key_lookup(keys)  # type: ignore[attr-defined]
+    plugin.registry.open_hive.return_value = MagicMock()
+    plugin.registry.open_key.side_effect = key_lookup(keys)
 
 
 def setup_hklm(
@@ -175,7 +181,7 @@ def setup_hklm(
     key_path: str,
 ) -> None:
     """Wire one key of a machine hive stored at the given path."""
-    plugin.context.hive_path.return_value = Path(hive_path)  # type: ignore[attr-defined]
+    plugin.context.hive_path.return_value = Path(hive_path)
     setup_keys(plugin, {key_path: tree_node})
 
 
@@ -183,38 +189,35 @@ def setup_usrclass_only(plugin: object, keys: dict[str, object]) -> None:
     """Answer these key paths out of UsrClass.dat, and nothing out of NTUSER.DAT."""
     lookup = key_lookup(keys)
 
-    def _open_hive(hive_file: Path) -> str:
-        """Name the hive file being opened, which the engine passes onward."""
+    def open_hive(hive_file: Path) -> str:
+        """Name the opened hive by its file, which the engine passes to open_key."""
         return Path(hive_file).name.lower()
 
-    def _open_key(hive: str, key_path: str) -> object | None:
-        """Answer wired key paths out of UsrClass.dat and nothing out of any other."""
+    def open_key(hive: str, key_path: str) -> object | None:
+        """Answer wired key paths out of UsrClass.dat, and None out of other hives."""
         return lookup(hive, key_path) if hive == "usrclass.dat" else None
 
-    plugin.registry.open_hive.side_effect = _open_hive  # type: ignore[attr-defined]
-    plugin.registry.open_key.side_effect = _open_key  # type: ignore[attr-defined]
+    plugin.registry.open_hive.side_effect = open_hive
+    plugin.registry.open_key.side_effect = open_key
 
 
-def setup_filesystem(
-    plugin: object,
-    files: dict[str, bytes | str],
-) -> None:
+def setup_filesystem(plugin: object, files: dict[str, bytes | str]) -> None:
     """Create the given files, keyed by path relative to the plugin's image_root."""
-    root = plugin.filesystem.image_root  # type: ignore[attr-defined]
-    for rel_path, content in files.items():
-        target = root / PureWindowsPath(rel_path)
+    root = plugin.filesystem.image_root
+    for relative_path, content in files.items():
+        target = root / PureWindowsPath(relative_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(content, bytes):
             target.write_bytes(content)
         else:
-            target.write_text(content)
+            target.write_text(content, encoding="utf-8", newline="\n")
 
 
-def windows_checks() -> dict[str, type[PersistencePlugin]]:
+def windows_checks() -> dict[str, type[WindowsPlugin]]:
     """Return the registered checks that read a Windows image."""
     discover_plugins("windows")
     return {
         check_id: plugin
         for check_id, plugin in PLUGIN_REGISTRY.items()
-        if plugin.platform == "windows"
+        if issubclass(plugin, WindowsPlugin)
     }

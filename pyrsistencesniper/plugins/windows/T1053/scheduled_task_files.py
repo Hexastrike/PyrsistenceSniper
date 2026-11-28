@@ -20,62 +20,64 @@ from pyrsistencesniper.core.models import (
 )
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
-from pyrsistencesniper.windows.registry import (
-    MACHINE_CLASS_ROOTS,
-    HiveProtocol,
-)
+from pyrsistencesniper.windows.registry import MACHINE_CLASS_ROOTS, HiveProtocol
 from pyrsistencesniper.windows.timeline import EventLogTime
 
 TASKS_DIRECTORY = r"Windows\System32\Tasks"
-
-# A stock Windows registers a few hundred tasks, a handful of folders deep and a
-# few kilobytes each. The bounds sit far above that and still stop a tree the
-# image inflated, and whatever one of them cuts is recorded as lost coverage.
-_MAX_DEPTH = 16
+_MAX_TASK_FOLDER_DEPTH = 16
 _MAX_TASK_FILES = 4096
-_MAX_TASK_BYTES = 1 << 20
+_MAX_TASK_FILE_BYTES = 1 << 20
 
-_CLSID_KEY = r"Classes\CLSID"
+_TASK_CREATED_EVENT = 4698
+_TASK_UPDATED_EVENT = 4702
+_TASK_DELETED_EVENT = 4699
+_TASK_REGISTERED_EVENT = 106
+_TASK_REGISTRATION_UPDATED_EVENT = 140
+_TASK_REGISTRATION_DELETED_EVENT = 141
 
 
 def task_event_evidence(task_name: str) -> tuple[TimeEvidence, ...]:
-    """Name the event log records that date a registration of this task."""
-    event_key = f"\\{task_name}"
+    """Name the event log records of a task being registered, updated or deleted."""
+    logged_name = f"\\{task_name}"
     return (
         EventLogTime(
             channel="Security",
-            event_ids=(4698, 4699),
+            event_ids=(_TASK_CREATED_EVENT, _TASK_UPDATED_EVENT, _TASK_DELETED_EVENT),
             match_field="TaskName",
-            match_value=event_key,
+            match_value=logged_name,
         ),
         EventLogTime(
             channel="Microsoft-Windows-TaskScheduler/Operational",
-            event_ids=(106, 140, 141),
+            event_ids=(
+                _TASK_REGISTERED_EVENT,
+                _TASK_REGISTRATION_UPDATED_EVENT,
+                _TASK_REGISTRATION_DELETED_EVENT,
+            ),
             match_field="TaskName",
-            match_value=event_key,
+            match_value=logged_name,
         ),
     )
 
 
 def _task_actions(document: bytes) -> tuple[list[str], list[str]]:
-    """Return the Exec command lines and ComHandler class ids of a task document."""
-    root = fromstring(document)
+    """Return the Exec command lines and ComHandler class ids under a task's Actions."""
+    task = fromstring(document)
     commands: list[str] = []
-    for action in root.findall(".//{*}Exec"):
+    for action in task.findall("{*}Actions/{*}Exec"):
         command = action.findtext("{*}Command", "")
         arguments = action.findtext("{*}Arguments", "")
         if command:
             commands.append(f"{command} {arguments}".strip() if arguments else command)
     class_ids = [
         action.findtext("{*}ClassId", "").strip()
-        for action in root.findall(".//{*}ComHandler")
+        for action in task.findall("{*}Actions/{*}ComHandler")
     ]
     return commands, class_ids
 
 
 @register_plugin
 class ScheduledTaskFiles(WindowsPlugin):
-    """Reports each Exec command and ComHandler server a task XML file declares."""
+    """Reports each task file's Exec commands and its ComHandler classes' servers."""
 
     definition = CheckDefinition(
         id="scheduled_task_files",
@@ -84,12 +86,12 @@ class ScheduledTaskFiles(WindowsPlugin):
         description=(
             "Scheduled task XML files under System32\\Tasks define the actions a task "
             "runs on its triggers: an Exec action starts a command line and a "
-            "ComHandler action loads the COM server its CLSID registers."
+            "ComHandler action activates a COM class by its CLSID."
         ),
     )
 
     def run(self) -> list[Finding]:
-        """Report every Exec and ComHandler action of the task files in the image."""
+        """Report each Exec command and ComHandler server of the image's task files."""
         tasks_root = self.filesystem.resolve(TASKS_DIRECTORY)
         if tasks_root is None:
             return []
@@ -113,81 +115,67 @@ class ScheduledTaskFiles(WindowsPlugin):
             )
         return task_files[:_MAX_TASK_FILES]
 
-    # The listing leaves links out, so the walk cannot leave the image or loop;
-    # the depth bound is what stops a tree nested without end.
     def _walk(self, directory: Path, depth: int) -> Iterator[Path]:
         """Yield the files of a task folder, then of its subfolders to the bound."""
         yield from self.filesystem.files(directory)
         subdirectories = self.filesystem.directories(directory)
-        if depth < _MAX_DEPTH:
+        if depth < _MAX_TASK_FOLDER_DEPTH:
             for subdirectory in subdirectories:
                 yield from self._walk(subdirectory, depth + 1)
         elif subdirectories:
             record_artifact_failure(
                 self.definition.id,
                 self.filesystem.image_relative(directory),
-                f"task folders nested more than {_MAX_DEPTH} deep were not read",
+                f"task folders nested more than {_MAX_TASK_FOLDER_DEPTH} deep were "
+                "left unread",
             )
 
     def _task_findings(self, task_file: Path, task_name: str) -> list[Finding]:
-        """Report the actions of one task file, recording one that will not parse."""
+        """Report one file's commands and servers, recording a read or parse failure."""
+        task_path = f"{TASKS_DIRECTORY}\\{task_name}"
         try:
             commands, class_ids = _task_actions(
-                read_bounded(task_file, _MAX_TASK_BYTES)
+                read_bounded(task_file, _MAX_TASK_FILE_BYTES)
             )
         except (OSError, ValueError, LookupError, ParseError) as error:
-            record_artifact_failure(
-                self.definition.id, f"{TASKS_DIRECTORY}\\{task_name}", error
-            )
+            record_artifact_failure(self.definition.id, task_path, error)
             return []
-        findings = [self._action_finding(task_name, command) for command in commands]
+        actions = [(command, self.definition.description) for command in commands]
         for clsid in class_ids:
             server = self._com_server(clsid)
             if server:
-                findings.append(
-                    self._action_finding(
-                        task_name,
-                        server,
-                        description=(
-                            f"ComHandler action activating COM class {clsid} in the "
-                            "Task Scheduler host process."
-                        ),
-                    )
+                description = (
+                    f"ComHandler action activating COM class {clsid} through its "
+                    "registered COM server."
                 )
-        return findings
+                actions.append((server, description))
+        time_evidence = (FileWriteTime(path=task_path), *task_event_evidence(task_name))
+        return [
+            self.make_finding(
+                path=task_path,
+                value=program,
+                access=AccessLevel.SYSTEM,
+                description=description,
+                time_evidence=time_evidence,
+            )
+            for program, description in actions
+        ]
 
     @functools.cached_property
     def _software(self) -> HiveProtocol | None:
         """Return the SOFTWARE hive, opened once for every ComHandler lookup."""
         return self.context.machine_hive("SOFTWARE")
 
-    # A CLSID registering neither server is left out: it yields nothing to
-    # hash, sign or classify, so the pipeline cannot assess it.
     def _com_server(self, clsid: str) -> str:
-        """Return the image a ComHandler class loads: its DLL, else its local server."""
+        """Return a class's native DLL, else its local server, else its 32-bit DLL."""
         software = self._software
         if software is None:
             return ""
-        # The class id is text from the task file. Both lookups find it among
-        # the subkeys of a CLSID key that is read once, where a key path built
-        # from it would search the hive once per class a hostile file names.
-        views = [(software, class_root) for class_root in MACHINE_CLASS_ROOTS]
-        return self.registry.inproc_server(clsid, views) or self.registry.local_server(
-            clsid, views[:1]
-        )
-
-    def _action_finding(
-        self, task_name: str, value: str, description: str = ""
-    ) -> Finding:
-        """Build the finding for one task action, carrying the task's time evidence."""
-        task_path = f"{TASKS_DIRECTORY}\\{task_name}"
-        return self.make_finding(
-            path=task_path,
-            value=value,
-            access=AccessLevel.SYSTEM,
-            description=description,
-            time_evidence=(
-                FileWriteTime(path=task_path),
-                *task_event_evidence(task_name),
-            ),
+        native_classes, wow64_classes = MACHINE_CLASS_ROOTS
+        native = (software, native_classes)
+        wow64 = (software, wow64_classes)
+        return (
+            self.registry.inproc_server(clsid, [native])
+            or self.registry.local_server(clsid, [native, wow64])
+            or self.registry.inproc_server(clsid, [wow64])
         )

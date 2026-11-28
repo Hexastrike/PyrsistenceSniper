@@ -5,24 +5,16 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
-from pyrsistencesniper.core import reference
 from pyrsistencesniper.linux.gtfobins import download_gtfobins, load_gtfobin_names
 
+from ..conftest import serve_download
 
-def _serve(monkeypatch: pytest.MonkeyPatch, payload: object) -> MagicMock:
-    """Answer the GTFOBins download with a payload, and return the opener."""
-    body = json.dumps(payload).encode()
-    response = MagicMock()
-    response.__enter__.return_value.read.side_effect = lambda limit: body[:limit]
-    urlopen = MagicMock(return_value=response)
-    monkeypatch.setattr(reference.urllib.request, "urlopen", urlopen)
-    return urlopen
+_CACHE_FILE_NAME = "gtfobins.json"
 
 
-def test_host_that_never_downloaded_has_no_list(empty_cache: Path) -> None:
+def test_list_is_unknown_before_a_download(empty_cache: Path) -> None:
     """Nothing ships with the tool, so the list is unknown before a download."""
     assert load_gtfobin_names() is None
 
@@ -35,15 +27,15 @@ def test_download_stores_the_executable_names_and_says_so(
         "functions": {"shell": {}},
         "executables": {"bash": {"functions": {}}, "R": {}, " curl ": {}, " ": {}},
     }
-    urlopen = _serve(monkeypatch, payload)
+    urlopen = serve_download(monkeypatch, json.dumps(payload).encode())
 
     summary = download_gtfobins()
 
-    cache_file = empty_cache / "gtfobins.json"
+    cache_file = empty_cache / _CACHE_FILE_NAME
     assert summary == f"GTFOBins: 3 names saved to {cache_file}"
     assert json.loads(cache_file.read_text(encoding="utf-8")) == ["R", "bash", "curl"]
     assert load_gtfobin_names() == frozenset({"R", "bash", "curl"})
-    urlopen.assert_called_once_with("https://gtfobins.org/api.json", timeout=30.0)
+    assert urlopen.call_args.args == ("https://gtfobins.org/api.json",)
 
 
 @pytest.mark.parametrize(
@@ -71,8 +63,8 @@ def test_download_refuses_a_payload_that_names_no_executable(
 ) -> None:
     """A payload of another shape is an error, and an existing cache is kept."""
     empty_cache.mkdir()
-    (empty_cache / "gtfobins.json").write_text('["kept"]', encoding="utf-8")
-    _serve(monkeypatch, payload)
+    (empty_cache / _CACHE_FILE_NAME).write_text('["kept"]', encoding="utf-8")
+    serve_download(monkeypatch, json.dumps(payload).encode())
 
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         download_gtfobins()

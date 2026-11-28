@@ -1,4 +1,4 @@
-"""Detect Office internal DLL overrides: WwlibtDll and PPCoreTDLL (T1137)."""
+"""WwlibtDll and PPCoreTDLL: the DLL overrides Word and PowerPoint read at startup."""
 
 from __future__ import annotations
 
@@ -7,23 +7,28 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 from pyrsistencesniper.windows.office import (
+    CLICK_TO_RUN_MACHINE,
     MACHINE_OFFICE_ROOTS,
     USER_OFFICE_ROOT,
     application_keys,
 )
 
-# Each application reads only its own override value from its own key.
-_OVERRIDES: tuple[tuple[str, str], ...] = (
-    ("Word", "WwlibtDll"),
-    ("PowerPoint", "PPCoreTDLL"),
-)
+_OVERRIDE_VALUE_BY_APPLICATION: dict[str, str] = {
+    "Word": "WwlibtDll",
+    "PowerPoint": "PPCoreTDLL",
+}
 
-_OFFICE_ROOTS: tuple[tuple[str, HiveScope], ...] = (
-    *(
-        (rf"SOFTWARE\{office_root}", HiveScope.HKLM)
-        for office_root in MACHINE_OFFICE_ROOTS
+_MACHINE_OFFICE_ROOT, _CLICK_TO_RUN_OFFICE_ROOT = MACHINE_OFFICE_ROOTS
+
+_OFFICE_ROOTS: tuple[tuple[str, HiveScope, bool], ...] = (
+    (rf"SOFTWARE\{_MACHINE_OFFICE_ROOT}", HiveScope.HKLM, True),
+    (rf"SOFTWARE\{_CLICK_TO_RUN_OFFICE_ROOT}", HiveScope.HKLM, False),
+    (
+        rf"SOFTWARE\{CLICK_TO_RUN_MACHINE}\Software\Wow6432Node\{_MACHINE_OFFICE_ROOT}",
+        HiveScope.HKLM,
+        False,
     ),
-    (USER_OFFICE_ROOT, HiveScope.HKU),
+    (USER_OFFICE_ROOT, HiveScope.HKU, False),
 )
 
 
@@ -41,9 +46,14 @@ class OfficeDllOverride(WindowsPlugin):
             "no administrator rights."
         ),
         targets=tuple(
-            RegistryTarget(path=application_key, values=value_name, scope=scope)
-            for office_root, scope in _OFFICE_ROOTS
-            for application, value_name in _OVERRIDES
+            RegistryTarget(
+                path=application_key,
+                values=value_name,
+                scope=scope,
+                include_wow64=include_wow64,
+            )
+            for office_root, scope, include_wow64 in _OFFICE_ROOTS
+            for application, value_name in _OVERRIDE_VALUE_BY_APPLICATION.items()
             for application_key in application_keys(office_root, application)
         ),
     )

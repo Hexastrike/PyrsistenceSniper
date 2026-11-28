@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
+import struct
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from pyrsistencesniper.core.filesystem import io_path, safe_is_file
+from pyrsistencesniper.core.filesystem import io_path
 from pyrsistencesniper.core.ledger import record_artifact_failure
 from pyrsistencesniper.core.models import (
     AccessLevel,
@@ -19,17 +21,14 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
     from typing import BinaryIO
 
-_CIM_PATHS: tuple[str, ...] = (
+_REPOSITORY_FILES: tuple[str, ...] = (
     r"Windows\System32\wbem\Repository\OBJECTS.DATA",
     r"Windows\System32\wbem\Repository\FS\OBJECTS.DATA",
 )
 
-# Detection anchors on these instance records. A property name such as
-# CommandLineTemplate belongs to the class schema Windows ships and is present
-# on every machine, in every installed language.
 _CONSUMER_CLASSES: tuple[str, ...] = (
     "ActiveScriptEventConsumer",
     "CommandLineEventConsumer",
@@ -37,65 +36,52 @@ _CONSUMER_CLASSES: tuple[str, ...] = (
     "NTEventLogEventConsumer",
     "SMTPEventConsumer",
 )
-# The one consumer class whose payload is a command line Windows starts.
-_COMMAND_LINE_CLASS = "CommandLineEventConsumer"
 
-_BINDING_RE = re.compile(
-    rb"((?:ActiveScript|CommandLine|LogFile|NTEventLog|SMTP)EventConsumer)"
-    rb'\.Name="([^"\x00]{1,256})"'
+_MAX_NAME_CHARS = 256
+_NAME_KEY_PATTERN = rb'\.Name="((?:[^"\\\x00]|\\[^\x00]){1,%d}+)"' % _MAX_NAME_CHARS
+_CONSUMER_REFERENCE = re.compile(
+    f"({'|'.join(map(re.escape, _CONSUMER_CLASSES))})".encode("ascii")
+    + _NAME_KEY_PATTERN
 )
+_FILTER_REFERENCE = re.compile(rb"__EventFilter" + _NAME_KEY_PATTERN)
+_KEY_ESCAPE = re.compile(rb"\\(.)", re.DOTALL)
 
-_FILTER_RE = re.compile(rb'__EventFilter\.Name="([^"\x00]{1,256})"')
+_TEXT_BYTES = frozenset(b"\t\n\r").union(range(0x20, 0x7F))
+_TEXT_FLAG = b"\x01"
+_OTHER_FLAG = b"\x00"
+# bytes.find on these flags finds runs six times faster than a regex on crafted heaps.
+_BYTE_FLAGS = b"".join(
+    _TEXT_FLAG if byte in _TEXT_BYTES else _OTHER_FLAG for byte in range(0x100)
+)
+_MIN_VALUE_CHARS = 4
+_VALUE_START = _TEXT_FLAG * _MIN_VALUE_CHARS
 
-# A stored value is a run of at least four printable characters. Runs are found
-# on a copy of the heap mapped to one flag per byte, with bytes.find: a regular
-# expression walks a heap crafted from shorter runs about ten times slower, and
-# ten thousand such heaps are what a hostile repository would supply.
-_MIN_VALUE_BYTES = 4
-_PRINTABLE_ASCII = range(0x20, 0x7F)
-_PRINTABLE = bytes(byte in _PRINTABLE_ASCII for byte in range(256))
-_VALUE_START = b"\x01" * _MIN_VALUE_BYTES
+_HEAP_LENGTH = struct.Struct("<I")
+_HEAP_LENGTH_FLAG = 0x8000_0000
+_HEAP_SEARCH_BYTES = 1024
+_FILTER_SEARCH_BYTES = 512
+_MAX_HEAP_VALUES = 6
 
-_HEADER_SEARCH = 1024
-_BINDING_WINDOW = 512
-_MAX_HEAP_STRINGS = 6
-_MAX_PAYLOAD = 300
-
-# The repository is read in overlapping windows, so a multi-gigabyte one costs
-# time but not memory. The overlap only has to exceed the longest span a record
-# scan reads past a match, which is the header search plus the longest heap.
 _WINDOW_BYTES = 4 * 1024 * 1024
 _OVERLAP_BYTES = 64 * 1024
-
-# Counts every record header and binding examined, kept or not. A count of the
-# kept ones alone would let a repository of records that yield nothing make the
-# scan read a heap for each of them without ever reaching the limit.
+_MAX_HEAP_BYTES = _OVERLAP_BYTES - _HEAP_SEARCH_BYTES
 _MAX_EXAMINED_RECORDS = 10_000
 
-# An instance heap opens with a little-endian length whose high bit is set, so
-# the record itself states where its values end. A record stating no length
-# (carved, or with its class name not heading the heap) is read to the longest
-# heap the overlap can carry across a read boundary, which is that overlap less
-# the header search. A value is kept whole up to that bound, and a report shows
-# its first _MAX_PAYLOAD characters and says so when it was cut.
-_HEAP_LENGTH_FLAG = 0x8000_0000
-_HEAP_LENGTH_MASK = 0x7FFF_FFFF
-_HEAP_LENGTH_BYTES = 4
-_MAX_HEAP_BYTES = _OVERLAP_BYTES - _HEADER_SEARCH
+_MAX_SHOWN_CHARS = 300
 
 
-class _Instance(NamedTuple):
-    """One consumer instance record: its class and the values its heap stores."""
+class _Consumer(NamedTuple):
+    """A consumer instance record: its class and the values its heap stores."""
 
     class_name: str
     values: tuple[str, ...]
 
 
 class _Binding(NamedTuple):
-    """One filter-to-consumer binding: the consumer it names, and its filter."""
+    """A filter-to-consumer binding: the class and name of its consumer, its filter."""
 
-    class_name: str
-    instance: str
+    consumer_class: str
+    consumer_name: str
     filter_name: str
 
 
@@ -105,230 +91,231 @@ def _class_name_hash(class_name: str) -> bytes:
     return digest.upper().encode("utf-16-le")
 
 
-_HEADER_RES: tuple[tuple[re.Pattern[bytes], str], ...] = tuple(
-    (re.compile(re.escape(_class_name_hash(class_name))), class_name)
+_INSTANCE_HEADERS: tuple[tuple[str, re.Pattern[bytes]], ...] = tuple(
+    (class_name, re.compile(re.escape(_class_name_hash(class_name))))
     for class_name in _CONSUMER_CLASSES
 )
 
 
-def _heap_end(data: bytes, heap_start: int, smallest_credible: int) -> int:
-    """Return where the heap ends: the length the record declares, else the bound."""
-    bound = min(heap_start + _MAX_HEAP_BYTES, len(data))
-    field = data[max(heap_start - _HEAP_LENGTH_BYTES, 0) : heap_start]
-    declared = int.from_bytes(field, "little")
-    if not declared & _HEAP_LENGTH_FLAG:
-        return bound
-    length = declared & _HEAP_LENGTH_MASK
-    if length < smallest_credible:
-        return bound
-    return min(heap_start + length, bound)
+def _matches_before(
+    pattern: re.Pattern[bytes], window: bytes, cutoff: int
+) -> Iterator[re.Match[bytes]]:
+    """Yield the matches of a pattern in a window that start before the cutoff."""
+    for match in pattern.finditer(window):
+        if match.start() >= cutoff:
+            return
+        yield match
 
 
-def _printable_runs(heap: bytes) -> Iterator[str]:
-    """Yield each run of at least four printable characters, in heap order."""
-    printable = heap.translate(_PRINTABLE)
-    start = printable.find(_VALUE_START)
+def _declared_heap_end(
+    window: bytes, heap_start: int, shortest_heap: int
+) -> int | None:
+    """Return the end a heap's flagged length declares, None if absent or too short."""
+    field: int = _HEAP_LENGTH.unpack_from(window, heap_start - _HEAP_LENGTH.size)[0]
+    length = field & ~_HEAP_LENGTH_FLAG
+    if not field & _HEAP_LENGTH_FLAG or length < shortest_heap:
+        return None
+    return heap_start + length
+
+
+def _text_runs(heap: bytes) -> Iterator[str]:
+    """Yield each run of at least four text characters, in heap order."""
+    flags = heap.translate(_BYTE_FLAGS)
+    start = flags.find(_VALUE_START)
     while start != -1:
-        end = printable.find(b"\x00", start)
+        end = flags.find(_OTHER_FLAG, start)
         if end == -1:
             end = len(heap)
         yield heap[start:end].decode("ascii")
-        start = printable.find(_VALUE_START, end)
+        start = flags.find(_VALUE_START, end)
 
 
-def _heap_values(data: bytes, start: int, class_name: str) -> tuple[str, ...]:
-    """Return the values stored in the instance heap that follows a class header."""
-    marker = b"\x00" + class_name.encode("ascii") + b"\x00"
-    index = data.find(marker, start, start + _HEADER_SEARCH)
-    if index == -1:
+def _is_own_value(run: str) -> bool:
+    """Report whether a carved run is a value; a system class name ends the heap."""
+    return not run.startswith("__")
+
+
+def _heap_values(window: bytes, header_start: int, class_name: str) -> tuple[str, ...]:
+    """Return the first values of the instance heap that follows a class header."""
+    class_string = b"\x00" + class_name.encode("ascii") + b"\x00"
+    heap_start = window.find(
+        class_string, header_start, header_start + _HEAP_SEARCH_BYTES
+    )
+    if heap_start == -1:
         return ()
-    heap = data[index + len(marker) : _heap_end(data, index, len(marker))]
-    values: list[str] = []
-    for text in _printable_runs(heap):
-        if text.startswith("__"):
-            break
-        values.append(text)
-        if len(values) == _MAX_HEAP_STRINGS:
-            break
-    return tuple(values)
+    values_start = heap_start + len(class_string)
+    furthest_end = heap_start + _MAX_HEAP_BYTES
+    declared_end = _declared_heap_end(window, heap_start, len(class_string))
+    runs: Iterator[str]
+    if declared_end is None:
+        carved_heap = window[values_start:furthest_end]
+        runs = itertools.takewhile(_is_own_value, _text_runs(carved_heap))
+    else:
+        runs = _text_runs(window[values_start : min(declared_end, furthest_end)])
+    return tuple(itertools.islice(runs, _MAX_HEAP_VALUES))
 
 
-def _nearest_filter(data: bytes, offset: int) -> str:
-    """Return the filter named closest after a consumer reference in a binding."""
-    match = _FILTER_RE.search(data, offset, offset + _BINDING_WINDOW)
-    return match.group(1).decode("ascii", "replace") if match else ""
+def _key_value(quoted: bytes) -> str:
+    """Return a quoted key value of an object path with its backslash escapes undone."""
+    return _KEY_ESCAPE.sub(rb"\1", quoted).decode("ascii", "replace")
 
 
-# Lazy on purpose: the reader stops asking once its budget is spent, and no
-# heap behind a later header is read for a record nobody will look at.
-def _window_records(window: bytes, cutoff: int) -> Iterator[_Instance | _Binding]:
-    """Yield each instance record and binding that starts before the cutoff."""
-    for header_re, class_name in _HEADER_RES:
-        for match in header_re.finditer(window):
-            if match.start() >= cutoff:
-                break
-            yield _Instance(class_name, _heap_values(window, match.start(), class_name))
-    for match in _BINDING_RE.finditer(window):
-        if match.start() >= cutoff:
-            break
+def _bound_filter(window: bytes, consumer_end: int) -> str:
+    """Return the filter a binding names after its consumer, empty without one."""
+    match = _FILTER_REFERENCE.search(
+        window, consumer_end, consumer_end + _FILTER_SEARCH_BYTES
+    )
+    return "" if match is None else _key_value(match.group(1))
+
+
+def _window_records(window: bytes, cutoff: int) -> Iterator[_Consumer | _Binding]:
+    """Yield each consumer instance and binding that starts before the cutoff."""
+    for class_name, header in _INSTANCE_HEADERS:
+        for match in _matches_before(header, window, cutoff):
+            yield _Consumer(class_name, _heap_values(window, match.start(), class_name))
+    for match in _matches_before(_CONSUMER_REFERENCE, window, cutoff):
         yield _Binding(
             match.group(1).decode("ascii"),
-            match.group(2).decode("ascii", "replace"),
-            _nearest_filter(window, match.end()),
+            _key_value(match.group(2)),
+            _bound_filter(window, match.end()),
         )
 
 
-def _iter_windows(handle: BinaryIO) -> Iterator[tuple[bytes, int]]:
-    """Yield each overlapping window with the offset past which matches are deferred."""
+def _overlapping_windows(handle: BinaryIO) -> Iterator[tuple[bytes, int]]:
+    """Yield overlapping windows of a file, each with where the next one takes over."""
     window = handle.read(_WINDOW_BYTES)
-    while window:
-        block = handle.read(_WINDOW_BYTES)
-        if not block:
-            yield window, len(window)
-            return
-        yield window, max(len(window) - _OVERLAP_BYTES, 0)
+    while block := handle.read(_WINDOW_BYTES):
+        yield window, len(window) - _OVERLAP_BYTES
         window = window[-_OVERLAP_BYTES:] + block
+    yield window, len(window)
 
 
-def _repository_records(handle: BinaryIO) -> Iterator[_Instance | _Binding]:
-    """Yield the records of a whole repository, read one window at a time."""
-    for window, cutoff in _iter_windows(handle):
+def _repository_records(handle: BinaryIO) -> Iterator[_Consumer | _Binding]:
+    """Yield the consumer instances and bindings of a repository, window by window."""
+    for window, cutoff in _overlapping_windows(handle):
         yield from _window_records(window, cutoff)
 
 
-def _heap_index(instances: list[_Instance]) -> dict[tuple[str, str], _Instance]:
-    """Map each (class, value) pair to the first instance record holding it."""
-    # Built once per repository. Scanning every heap per binding instead is
-    # quadratic, and a crafted repository supplies both sides of that product.
-    index: dict[tuple[str, str], _Instance] = {}
-    for instance in instances:
-        for value in instance.values:
-            index.setdefault((instance.class_name, value), instance)
-    return index
+def _consumers_by_value(
+    consumers: list[_Consumer],
+) -> dict[tuple[str, str], _Consumer]:
+    """Map each class and value pair to the first consumer instance storing it."""
+    by_value: dict[tuple[str, str], _Consumer] = {}
+    for consumer in consumers:
+        for value in consumer.values:
+            by_value.setdefault((consumer.class_name, value), consumer)
+    return by_value
 
 
-# Heap order differs per class and no property names survive in a record, so
-# the longest value beside the instance's name is taken to be its payload.
-def _payload(values: tuple[str, ...], instance_name: str = "") -> str:
-    """Return the longest value an instance stores, its own name left out."""
-    return max(
-        (value for value in values if value != instance_name), key=len, default=""
-    )
+def _payload(values: Iterable[str]) -> str:
+    """Return the longest value, taken as the payload since a heap names no property."""
+    return max(values, key=len, default="")
+
+
+def _command(consumer_class: str, payload: str) -> str:
+    """Return the command line a consumer starts, empty when it starts no program."""
+    return payload if consumer_class == "CommandLineEventConsumer" else ""
 
 
 def _shown(value: str) -> str:
     """Return a value as a report shows it, cut to the limit and marked when cut."""
-    if len(value) <= _MAX_PAYLOAD:
+    if len(value) <= _MAX_SHOWN_CHARS:
         return value
-    return f"{value[:_MAX_PAYLOAD]} ... ({len(value)} characters)"
+    return f"{value[:_MAX_SHOWN_CHARS]} ... ({len(value)} characters)"
 
 
-def _describe_bound(binding: _Binding, payload: str) -> str:
-    """Render a consumer instance named by a binding, with its filter and payload."""
-    description = f'{binding.class_name} "{binding.instance}"'
+def _binding_row(binding: _Binding, consumer: _Consumer | None) -> tuple[str, str]:
+    """Return the description and command of a binding and the consumer it names."""
+    values = () if consumer is None else consumer.values
+    payload = _payload(value for value in values if value != binding.consumer_name)
+    description = f'{binding.consumer_class} "{binding.consumer_name}"'
     if binding.filter_name:
         description += f' bound to filter "{binding.filter_name}"'
     if payload:
         description += f": {_shown(payload)}"
-    return description
+    return description, _command(binding.consumer_class, payload)
 
 
-def _describe_unbound(instance: _Instance) -> str:
-    """Render an instance record that no surviving binding refers to."""
-    return f"{instance.class_name} instance: {' | '.join(map(_shown, instance.values))}"
-
-
-def _command(class_name: str, payload: str) -> str:
-    """Return the command line a consumer starts, empty when it starts no program."""
-    return payload if class_name == _COMMAND_LINE_CLASS else ""
+def _instance_row(consumer: _Consumer) -> tuple[str, str]:
+    """Return the description and command of a consumer instance no binding shows."""
+    listed = " | ".join(map(_shown, consumer.values))
+    description = f"{consumer.class_name} instance: {listed}"
+    return description, _command(consumer.class_name, _payload(consumer.values))
 
 
 @register_plugin
 class WmiEventSubscription(WindowsPlugin):
-    """Reports each WMI event consumer recorded in the CIM repository."""
+    """Reports the WMI event consumers and bindings recorded in the CIM repository."""
 
     definition = CheckDefinition(
         id="wmi_event_subscription",
         technique="WMI Event Subscription",
         mitre_id="T1546.003",
         description=(
-            "WMI permanent event subscriptions (CommandLineEventConsumer, "
-            "ActiveScriptEventConsumer) execute commands or scripts in "
-            "response to system events. These persist in the CIM repository "
-            "and survive reboots."
+            "A WMI event consumer recorded in the CIM repository. When bound to an "
+            "event filter, it acts each time the filter's event occurs, across "
+            "reboots: a CommandLineEventConsumer starts a program, an "
+            "ActiveScriptEventConsumer runs a script."
         ),
     )
 
     def run(self) -> list[Finding]:
-        """Report consumer instances recorded in the CIM repository."""
+        """Report the consumers and bindings of each CIM repository the image holds."""
         findings: list[Finding] = []
-        for repository in _CIM_PATHS:
-            host_path = self.filesystem.resolve(repository)
-            if host_path is None or not safe_is_file(host_path):
+        for repository in _REPOSITORY_FILES:
+            host_path = self.filesystem.resolve_file(repository)
+            if host_path is None:
                 continue
-            instances, bindings = self._read_records(host_path, repository)
-            findings.extend(self._consumer_findings(instances, bindings, repository))
+            consumers, bindings = self._read_records(host_path, repository)
+            findings.extend(self._findings(consumers, bindings, repository))
         return findings
 
     def _read_records(
         self, host_path: Path, repository: str
-    ) -> tuple[list[_Instance], list[_Binding]]:
-        """Stream the repository so its size costs the scan time but not memory."""
-        instances: list[_Instance] = []
-        bindings: dict[tuple[str, str], _Binding] = {}
-        examined = 0
+    ) -> tuple[list[_Consumer], list[_Binding]]:
+        """Read the distinct consumer instances and bindings of a repository file."""
+        consumers: list[_Consumer] = []
+        bindings: list[_Binding] = []
+        repository_file = io_path(host_path)
         try:
-            repository_bytes = io_path(host_path).stat().st_size
-            with io_path(host_path).open("rb") as handle:
-                for record in _repository_records(handle):
-                    if examined == _MAX_EXAMINED_RECORDS:
-                        record_artifact_failure(
-                            self.definition.id,
-                            repository,
-                            f"stopped after examining {examined} consumer records; "
-                            f"the rest of the {repository_bytes} byte repository "
-                            "was not examined",
-                        )
-                        break
-                    examined += 1
-                    # An uncompacted repository keeps stale copies of a binding,
-                    # and the first copy read stands for them all.
+            with repository_file.open("rb") as handle:
+                records = _repository_records(handle)
+                for record in itertools.islice(records, _MAX_EXAMINED_RECORDS):
                     if isinstance(record, _Binding):
-                        bindings.setdefault(
-                            (record.class_name, record.instance), record
-                        )
+                        bindings.append(record)
                     elif record.values:
-                        instances.append(record)
-        except (OSError, MemoryError) as error:
+                        consumers.append(record)
+                if next(records, None) is not None:
+                    size = repository_file.stat().st_size
+                    record_artifact_failure(
+                        self.definition.id,
+                        repository,
+                        f"stopped after examining {_MAX_EXAMINED_RECORDS} consumer "
+                        f"and binding records of the {size} byte repository",
+                    )
+        except OSError as error:
             record_artifact_failure(self.definition.id, repository, error)
-        return instances, list(bindings.values())
+        return list(dict.fromkeys(consumers)), list(dict.fromkeys(bindings))
 
-    def _consumer_findings(
-        self, instances: list[_Instance], bindings: list[_Binding], repository: str
+    def _findings(
+        self, consumers: list[_Consumer], bindings: list[_Binding], repository: str
     ) -> list[Finding]:
-        """Report each bound consumer, then each instance no binding names."""
-        index = _heap_index(instances)
-        consumers: list[tuple[str, str]] = []
-        for binding in bindings:
-            named = index.get((binding.class_name, binding.instance))
-            payload = "" if named is None else _payload(named.values, binding.instance)
-            consumers.append(
-                (
-                    _describe_bound(binding, payload),
-                    _command(binding.class_name, payload),
-                )
-            )
-        bound_names = {binding.instance for binding in bindings}
-        consumers.extend(
-            (
-                _describe_unbound(instance),
-                _command(instance.class_name, _payload(instance.values)),
-            )
-            for instance in instances
-            if bound_names.isdisjoint(instance.values)
+        """Report each binding and its consumer, then each consumer no binding shows."""
+        by_value = _consumers_by_value(consumers)
+        bound_consumers = {
+            binding: by_value.get((binding.consumer_class, binding.consumer_name))
+            for binding in bindings
+        }
+        rows = [
+            _binding_row(binding, consumer)
+            for binding, consumer in bound_consumers.items()
+        ]
+        shown_by_binding = set(bound_consumers.values())
+        rows.extend(
+            _instance_row(consumer)
+            for consumer in consumers
+            if consumer not in shown_by_binding
         )
-        # The repository is one file for every consumer, so its write time dates
-        # the last change to any of them and is only weak evidence for one.
         return [
             self.make_finding(
                 path=repository,
@@ -337,5 +324,5 @@ class WmiEventSubscription(WindowsPlugin):
                 command=command,
                 time_evidence=(FileWriteTime(path=repository, weak=True),),
             )
-            for description, command in consumers
+            for description, command in rows
         ]

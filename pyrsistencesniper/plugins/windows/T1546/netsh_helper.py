@@ -10,20 +10,21 @@ from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
 @register_plugin
 class NetshHelper(WindowsPlugin):
-    """Reports every helper DLL registered under the machine NetSh key."""
+    """Reports every helper DLL registered under the NetSh key, in both views."""
 
     definition = CheckDefinition(
         id="netsh_helper",
         technique="Netsh Helper DLL",
         mitre_id="T1546.007",
         description=(
-            "Netsh helper DLLs registered under HKLM\\SOFTWARE\\Microsoft\\NetSh are "
-            "loaded every time netsh.exe runs."
+            "Netsh helper DLLs registered under the NetSh key are loaded every time "
+            "netsh.exe runs. A 32-bit netsh.exe reads the key's Wow6432Node copy."
         ),
         targets=(
             RegistryTarget(
                 path=r"SOFTWARE\Microsoft\NetSh",
                 scope=HiveScope.HKLM,
+                include_wow64=True,
             ),
         ),
     )

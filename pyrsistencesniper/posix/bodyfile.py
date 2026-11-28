@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,15 +14,12 @@ from pyrsistencesniper.posix.paths import follow_links
 
 logger = logging.getLogger(__name__)
 
-# name, then inode, mode, uid, gid, size, atime, mtime, ctime, crtime
-_TRAILING_FIELDS = 9
-_LINK_ARROW = " -> "
-# fls marks entries it recovered from unallocated directory slots. Those files
-# were already deleted on the running host.
-_DELETED_MARKERS = (" (deleted)", " (deleted-realloc)")
-# A bodyfile of a whole filesystem holds a line per file. This bound is far
-# above any real host and still refuses a file built to exhaust memory.
-_MAX_ENTRIES = 8_000_000
+_FIELDS_AFTER_NAME = 9
+_NON_REGULAR_MODE = r"[^-r](?:[-r][-w][-xsS]){2}[-r][-w][-xtT]"
+_NON_EXECUTABLE_MODE = r"[-r](?:[-r][-w][-S]){2}[-r][-w][-T]"
+_UNRUNNABLE_MODE = re.compile(f"{_NON_REGULAR_MODE}|{_NON_EXECUTABLE_MODE}")
+_MAX_NUMBER_DIGITS = len(str(2**64 - 1))
+_MAX_BODYFILE_ENTRIES = 8_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +32,6 @@ class BodyEntry:
     modified: int = 0
     changed: int = 0
     born: int = 0
-    # Where a symbolic link points, empty for anything else
     link_target: str = ""
 
     @property
@@ -52,47 +51,64 @@ class BodyEntry:
 
     @property
     def is_regular_file(self) -> bool:
-        """Report whether the path is a regular file."""
-        return self.permissions.startswith("-")
+        """Report whether the path is a regular file, typed "-" by find, "r" by fls."""
+        return self.permissions.startswith(("-", "r"))
+
+    @property
+    def may_be_executable_file(self) -> bool:
+        """Report whether the mode allows a regular file with an execute bit."""
+        return _UNRUNNABLE_MODE.fullmatch(self.permissions) is None
 
 
-def _number(text: str) -> int:
-    """Read an integer field, treating anything else as unknown."""
-    try:
-        return int(float(text))
-    except ValueError:
+def _is_digits(text: str) -> bool:
+    """Report whether text is one or more ASCII digits."""
+    return text.isascii() and text.isdigit()
+
+
+def _number(field: str) -> int:
+    """Return the whole part of a decimal field, or 0 when it holds no such number."""
+    whole, _, fraction = field.partition(".")
+    digits = whole.removeprefix("-")
+    if len(digits) > _MAX_NUMBER_DIGITS or not _is_digits(digits):
         return 0
+    if fraction and not _is_digits(fraction):
+        return 0
+    return int(whole)
 
 
-def _normalize(path: str) -> str:
-    """Return an absolute path with no trailing slash, the index key form."""
+def _index_key(path: str) -> str:
+    """Return the form a path is indexed under: absolute, without a trailing slash."""
     return "/" + path.strip("/")
 
 
+def _is_deleted(name: str, mode: str) -> bool:
+    """Report whether fls marked an entry deleted, its directory slot unallocated."""
+    return "/" in mode and name.endswith((" (deleted)", " (deleted-realloc)"))
+
+
 def _parse_line(line: str) -> tuple[str, BodyEntry] | None:
-    """Split one bodyfile line into its path and entry, or None when unusable."""
-    # A file name may itself contain the separator, so the fixed fields are
-    # peeled from the right and whatever remains after the first one is the name.
-    fields = line.rstrip("\r\n").rsplit("|", _TRAILING_FIELDS)
-    if len(fields) != _TRAILING_FIELDS + 1:
+    """Split a line into its path and entry, None for a broken, deleted or dot entry."""
+    fields = line.rstrip("\r\n").rsplit("|", _FIELDS_AFTER_NAME)
+    if len(fields) != _FIELDS_AFTER_NAME + 1:
         return None
     _digest, separator, name = fields[0].partition("|")
-    if not separator or not name:
-        return None
-    if name.endswith(_DELETED_MARKERS):
-        return None
     _inode, mode, _uid, _gid, size, _accessed, modified, changed, born = fields[1:]
-    link_target = ""
-    if mode.rpartition("/")[2].startswith("l") and _LINK_ARROW in name:
-        name, _, link_target = name.partition(_LINK_ARROW)
-    return _normalize(name), BodyEntry(
+    if not separator or not name or _is_deleted(name, mode):
+        return None
+    entry = BodyEntry(
         mode=mode,
         size=_number(size),
         modified=_number(modified),
         changed=_number(changed),
         born=_number(born),
-        link_target=link_target,
     )
+    if entry.is_symlink and " -> " in name:
+        name, _, target = name.partition(" -> ")
+        entry = dataclasses.replace(entry, link_target=target)
+    path = _index_key(name)
+    if path.rpartition("/")[2] in (".", ".."):
+        return None
+    return path, entry
 
 
 class Bodyfile:
@@ -100,12 +116,11 @@ class Bodyfile:
 
     def __init__(self, entries: dict[str, BodyEntry], source: Path) -> None:
         self._entries = entries
-        self._children: dict[str, list[str]] | None = None
         self.source = source
 
     @classmethod
     def load(cls, source: Path) -> Bodyfile:
-        """Read a bodyfile, keeping the first live entry recorded for each path."""
+        """Read a bodyfile, keeping each path's first entry, up to the entry limit."""
         entries: dict[str, BodyEntry] = {}
         with io_path(source).open(
             "r", encoding="utf-8", errors="surrogateescape", newline="\n"
@@ -115,49 +130,50 @@ class Bodyfile:
                 if parsed is None:
                     continue
                 path, entry = parsed
-                entries.setdefault(path, entry)
-                if len(entries) >= _MAX_ENTRIES:
+                if path in entries:
+                    continue
+                if len(entries) == _MAX_BODYFILE_ENTRIES:
                     logger.warning(
                         "Bodyfile %s holds more than %d entries; the rest is ignored",
                         source,
-                        _MAX_ENTRIES,
+                        _MAX_BODYFILE_ENTRIES,
                     )
                     break
+                entries[path] = entry
         return cls(entries, source)
 
     def __len__(self) -> int:
+        """Return how many paths the bodyfile records."""
         return len(self._entries)
+
+    @functools.cached_property
+    def _names_by_directory(self) -> dict[str, list[str]]:
+        """Index the recorded names by the directory that holds them."""
+        index: dict[str, list[str]] = {}
+        for path in self._entries:
+            parent, _, name = path.rpartition("/")
+            if name:
+                index.setdefault(parent or "/", []).append(name)
+        return index
 
     def lookup(self, image_path: str) -> BodyEntry | None:
         """Return the entry recorded for an image path, or None."""
-        return self._entries.get(_normalize(image_path))
+        return self._entries.get(_index_key(image_path))
 
     def link_target(self, image_path: str) -> str:
         """Return where a recorded symbolic link points, or empty for anything else."""
-        entry = self._entries.get(image_path)
-        return entry.link_target if entry is not None else ""
+        entry = self.lookup(image_path)
+        return "" if entry is None else entry.link_target
 
     def resolve(self, image_path: str) -> str:
-        """Return the path an image path names once recorded links are followed."""
-        # The bodyfile lists every file under its real path. A collector may
-        # still store a file under a path that crossed a link on the host, such
-        # as /lib/systemd on a merged-/usr system, so lookups go through here.
+        """Return the path the bodyfile lists a file under, recorded links followed."""
         return follow_links(image_path, self.link_target)
 
     def children(self, image_path: str) -> list[str]:
         """Return the names recorded directly inside a directory."""
-        if self._children is None:
-            index: dict[str, list[str]] = {}
-            for path in self._entries:
-                parent, _, name = path.rpartition("/")
-                if name:
-                    index.setdefault(parent or "/", []).append(name)
-            self._children = index
-        return self._children.get(_normalize(image_path), [])
+        return self._names_by_directory.get(_index_key(image_path), [])
 
     def lists_directory(self, image_path: str) -> bool:
-        """Report whether the bodyfile walked this directory at all."""
-        # Absence is only evidence inside a directory the collector listed. A
-        # path below a filesystem it skipped is unknown.
+        """Report whether the bodyfile records this path as a directory."""
         entry = self.lookup(image_path)
         return entry is not None and entry.is_directory

@@ -1,4 +1,4 @@
-"""Detection for Time Providers."""
+"""Time providers: the DLLs registered for the Windows Time service to load."""
 
 from __future__ import annotations
 
@@ -17,8 +17,9 @@ class TimeProviders(WindowsPlugin):
         technique="Time Providers",
         mitre_id="T1547.003",
         description=(
-            "Time provider DLLs are loaded by the W32Time service at startup. The "
-            "defaults are NtpClient, NtpServer and VMICTimeProvider (Hyper-V)."
+            "The W32Time service loads the DLL of each enabled time provider when it "
+            "starts. The defaults are NtpClient, NtpServer and VMICTimeProvider "
+            "(Hyper-V)."
         ),
         targets=(
             RegistryTarget(

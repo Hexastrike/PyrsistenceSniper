@@ -1,75 +1,94 @@
-"""COM classes Explorer loads from ShellExecuteHooks and SharedTaskScheduler."""
+"""COM classes listed under the ShellExecuteHooks and SharedTaskScheduler keys."""
 
 from __future__ import annotations
-
-import dataclasses
 
 from pyrsistencesniper.core.models import CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
-from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
+from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget, read_targets
 from pyrsistencesniper.windows.paths import expand_env_vars
+from pyrsistencesniper.windows.registry import MACHINE_CLASS_ROOTS
+
+_NATIVE_MACHINE_CLASSES, _WOW64_MACHINE_CLASSES = MACHINE_CLASS_ROOTS
 
 
-# Each value name of these keys is the CLSID Explorer loads. The data is a
-# caption or empty, so the name is the finding and the class's DLL its file.
+def _class_list(key_path: str) -> RegistryTarget:
+    """Return the target of a SOFTWARE key that lists COM classes as its value names."""
+    return RegistryTarget(
+        path=rf"SOFTWARE\{key_path}", scope=HiveScope.HKLM, report_names=True
+    )
+
+
+_SHELL_EXECUTE_HOOKS = _class_list(
+    r"Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks"
+)
+_WOW64_SHELL_EXECUTE_HOOKS = _class_list(
+    r"Wow6432Node\Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks"
+)
+_SHARED_TASK_SCHEDULER = _class_list(
+    r"Microsoft\Windows\CurrentVersion\Explorer\SharedTaskScheduler"
+)
+_CLASS_ROOT_BY_LIST: dict[RegistryTarget, str] = {
+    _SHELL_EXECUTE_HOOKS: _NATIVE_MACHINE_CLASSES,
+    _WOW64_SHELL_EXECUTE_HOOKS: _WOW64_MACHINE_CLASSES,
+    _SHARED_TASK_SCHEDULER: _NATIVE_MACHINE_CLASSES,
+}
+
+
 class _ExplorerComList(WindowsPlugin):
-    """Base for checks whose key lists COM classes as its value names."""
+    """Base of the checks whose keys list COM classes by CLSID as their value names."""
 
     def run(self) -> list[Finding]:
-        """Report each listed CLSID, with the DLL it loads as the file to inspect."""
-        return [
-            dataclasses.replace(
-                finding,
-                resolve_target=expand_env_vars(
-                    self.context.inproc_server(finding.value)
-                ),
+        """Report each listed CLSID with the DLL it has in the classes of its view."""
+        software = self.context.machine_hive("SOFTWARE")
+        if software is None:
+            return []
+        findings: list[Finding] = []
+        for class_list in self.definition.targets:
+            view_classes = [(software, _CLASS_ROOT_BY_LIST[class_list])]
+            findings.extend(
+                self.make_finding(
+                    path=hit.path,
+                    value=hit.value,
+                    access=hit.access,
+                    resolve_target=expand_env_vars(
+                        self.registry.inproc_server(hit.value, view_classes)
+                    ),
+                )
+                for hit in read_targets((class_list,), self.context)
             )
-            for finding in super().run()
-        ]
+        return findings
 
 
 @register_plugin
 class ShellExecuteHooks(_ExplorerComList):
-    """Reports every CLSID registered as a ShellExecute hook."""
+    """Reports every CLSID registered as a ShellExecute hook, in both machine views."""
 
     definition = CheckDefinition(
         id="shell_execute_hooks",
         technique="ShellExecuteHooks",
         mitre_id="T1546",
         description=(
-            "ShellExecuteHooks DLLs are loaded by Explorer.exe every "
-            "time ShellExecute is called (double-clicking files, opening "
-            "documents, running programs from the Start menu). The key "
-            "is normally empty on modern Windows."
+            "ShellExecuteHooks lists COM classes that ShellExecute loads into the "
+            "calling process while the EnableShellExecuteHooks Explorer policy is "
+            "set. A 32-bit process reads the hooks and classes of the Wow6432Node "
+            "view. The key is normally empty on modern Windows."
         ),
-        targets=(
-            RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks",
-                scope=HiveScope.HKLM,
-                report_names=True,
-            ),
-        ),
+        targets=(_SHELL_EXECUTE_HOOKS, _WOW64_SHELL_EXECUTE_HOOKS),
     )
 
 
 @register_plugin
 class SharedTaskScheduler(_ExplorerComList):
-    """Reports every CLSID registered under SharedTaskScheduler."""
+    """Reports every CLSID registered under SharedTaskScheduler in the native view."""
 
     definition = CheckDefinition(
         id="shared_task_scheduler",
         technique="SharedTaskScheduler",
         mitre_id="T1546",
         description=(
-            "SharedTaskScheduler lists COM objects Explorer.exe loads at shell "
+            "SharedTaskScheduler lists COM objects for Explorer.exe to load at shell "
             "startup. The key is normally empty on modern Windows."
         ),
-        targets=(
-            RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SharedTaskScheduler",
-                scope=HiveScope.HKLM,
-                report_names=True,
-            ),
-        ),
+        targets=(_SHARED_TASK_SCHEDULER,),
     )

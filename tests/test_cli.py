@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import csv
+import errno
+import os
+import runpy
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -21,6 +25,7 @@ from pyrsistencesniper.core.models import (
 )
 from pyrsistencesniper.core.platform import Platform, ScanContext
 from pyrsistencesniper.core.profile import CheckPolicy, DetectionProfile
+from pyrsistencesniper.detection.platforms import UnknownPlatformError, detect_platform
 from pyrsistencesniper.plugins import PLUGIN_REGISTRY
 
 from .posix.conftest import make_tree
@@ -30,10 +35,19 @@ pytestmark = pytest.mark.usefixtures("restored_package_logger")
 _TASK_XML = r"C:\Windows\System32\Tasks\Microsoft\Windows\Foo\Bar"
 _SOFTWARE = SourceRecord(name="SOFTWARE", status=SourceStatus.OPENED)
 _TRACEBACK_HINT = "Re-run with -v for a full traceback.\n"
+_NAME_WITH_CONTROLS = "evil\x1b[2J\nforged line"
+
+_CLOSED_PIPE_ERRNO = errno.EINVAL if os.name == "nt" else errno.EPIPE
+_CLOSED_PIPE_FAILURE = (
+    f"Error: [Errno {_CLOSED_PIPE_ERRNO}] {os.strerror(_CLOSED_PIPE_ERRNO)}\n"
+    f"{_TRACEBACK_HINT}"
+)
+_LINE_BUFFERED = 1
+_BUFFERED_UNTIL_THE_LAST_FLUSH = 1 << 20
 
 
-def _nothing() -> None:
-    """Lose no coverage: the default for a scan that reads everything."""
+def _lose_nothing() -> None:
+    """Lose no coverage, as a scan that reads every source does."""
 
 
 class _StubContext(ScanContext):
@@ -42,17 +56,19 @@ class _StubContext(ScanContext):
     platform = "stub"
 
     def __init__(self, hostname: str, records: tuple[SourceRecord, ...]) -> None:
-        self.root = Path()
+        self.reads: list[str] = []
         self._hostname = hostname
         self._records = records
 
     @property
     def hostname(self) -> str:
-        """Return the host name the test gave the scan."""
+        """Return the host name the test gave the scan, noting the read."""
+        self.reads.append("hostname")
         return self._hostname
 
     def inventory(self) -> tuple[SourceRecord, ...]:
-        """Return the source records the test gave the scan."""
+        """Return the source records the test gave the scan, noting the read."""
+        self.reads.append("inventory")
         return self._records
 
     def resolve(self, finding: Finding) -> Finding:
@@ -73,16 +89,15 @@ class _StubScan:
     hostname: str = ""
     inventory: tuple[SourceRecord, ...] = (_SOFTWARE,)
     findings: tuple[Finding, ...] = ()
-    # Run while the context is built and while the pipeline runs, so a test can
-    # lose coverage at the moment a real scan would.
-    while_building: Callable[[], None] = _nothing
-    while_scanning: Callable[[], None] = _nothing
+    while_building_context: Callable[[], None] = _lose_nothing
+    while_scanning: Callable[[], None] = _lose_nothing
     built_with: tuple[Path, str, Path | None] | None = None
-    context: ScanContext | None = None
+    context: _StubContext | None = None
     detect: MagicMock = field(default_factory=MagicMock)
     pipeline: MagicMock = field(default_factory=MagicMock)
     render: MagicMock = field(default_factory=MagicMock)
     refresh: MagicMock = field(default_factory=MagicMock)
+    other_refresh: MagicMock = field(default_factory=MagicMock)
 
     def platforms(self) -> tuple[Platform, Platform]:
         """Return the scanned stub platform and a second one that owns --bodyfile."""
@@ -104,6 +119,7 @@ class _StubScan:
             metadata_option="bodyfile",
             change_basis="",
             change_artifacts="",
+            refresh_data=self.other_refresh,
         )
         return scanned, other
 
@@ -112,7 +128,7 @@ class _StubScan:
     ) -> ScanContext:
         """Note what the CLI asked for and return the arranged context."""
         self.built_with = (path, hostname, metadata_file)
-        self.while_building()
+        self.while_building_context()
         self.context = _StubContext(self.hostname, self.inventory)
         return self.context
 
@@ -150,20 +166,32 @@ def scan(tmp_path: Path) -> Iterator[_StubScan]:
 
 @pytest.fixture
 def banner() -> Iterator[MagicMock]:
-    """Stand in for the banner, which the tests' captured stderr would never show."""
+    """Stand in for the banner, so a test sees whether the CLI showed it."""
     with patch("pyrsistencesniper.cli.print_banner") as print_banner:
         yield print_banner
 
 
 def _run(*arguments: object) -> int:
-    """Run the CLI with the given arguments and return its exit code."""
+    """Run the CLI with the given arguments and return the number it exits with."""
     with patch("sys.argv", ["pyrsistencesniper", *map(str, arguments)]):
         try:
             main()
         except SystemExit as stop:
-            # A message in place of a code is a defect, and int() fails on one.
             return int(stop.code or 0)
     return 0
+
+
+def _run_into_a_closed_pipe(
+    *arguments: object, buffering: int = _BUFFERED_UNTIL_THE_LAST_FLUSH
+) -> int:
+    """Run the CLI into a closed pipe, then flush its stdout as Python does at exit."""
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    with os.fdopen(write_end, "w", encoding="utf-8", buffering=buffering) as stdout:
+        with patch("sys.stdout", stdout):
+            exit_code = _run(*arguments)
+        stdout.flush()
+    return exit_code
 
 
 def _file(directory: Path, name: str, content: str = "") -> Path:
@@ -276,6 +304,14 @@ def test_report_carries_what_the_scan_found_read_and_how_it_dates(
     )
 
 
+def test_hostname_is_read_before_the_inventory_is_taken(scan: _StubScan) -> None:
+    """The inventory comes last, so it records the source the hostname is read from."""
+    assert _run(scan.target) == 0
+
+    assert scan.context is not None
+    assert scan.context.reads == ["hostname", "inventory"]
+
+
 @pytest.mark.parametrize(
     "records",
     [
@@ -307,7 +343,7 @@ def test_scan_that_lost_no_coverage_exits_zero_and_stays_quiet(
 def test_lost_source_exits_two_and_is_named(
     scan: _StubScan, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A source that would not open fails the run without being a fatal error."""
+    """Each lost source is named, and the run exits 2 after its report is written."""
     scan.inventory = (
         _SOFTWARE,
         SourceRecord(
@@ -369,21 +405,21 @@ def test_coverage_lost_during_the_scan_exits_two_and_reaches_the_report(
     lose: Callable[[], None],
     failure: CheckFailure,
 ) -> None:
-    """What a check could not read is rendered with the report and fails the run."""
+    """What a check failed to read is rendered with the report and fails the run."""
     scan.while_scanning = lose
 
     assert _run(scan.target) == 2
 
     assert scan.report.failures == (failure,)
     assert capsys.readouterr().err.endswith(
-        "Scan incomplete: 1 check(s) or artifact(s) produced nothing\n"
+        "Scan incomplete: 1 check(s) or artifact(s) failed\n"
         f"  {failure.label}: {failure.error}\n"
     )
 
 
 def test_coverage_lost_while_the_context_is_built_is_kept(scan: _StubScan) -> None:
     """The ledger is emptied before the context is built, so a loss there is kept."""
-    scan.while_building = _lose_an_artifact
+    scan.while_building_context = _lose_an_artifact
 
     assert _run(scan.target) == 2
 
@@ -395,7 +431,7 @@ def test_coverage_lost_while_the_context_is_built_is_kept(scan: _StubScan) -> No
 def test_scan_starts_with_an_empty_ledger(
     scan: _StubScan, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """What an earlier scan lost is never reported as this scan's loss."""
+    """What an earlier scan recorded is left out of this scan's report."""
     ledger.record_check_failure("stale_check", "left by an earlier scan")
     ledger.record_skip(Path("stale.lnk"), OSError("left by an earlier scan"))
 
@@ -414,7 +450,7 @@ def test_scan_starts_with_an_empty_ledger(
             "7 path(s) could not be read and were skipped: a, b, c, d, e (+2 more)",
         ),
     ],
-    ids=["few", "more than are shown"],
+    ids=["few", "more than are listed"],
 )
 def test_skipped_paths_are_warned_about_without_failing_the_scan(
     scan: _StubScan,
@@ -425,7 +461,7 @@ def test_skipped_paths_are_warned_about_without_failing_the_scan(
     """Skipped paths are named in a warning, and a long list is cut short."""
 
     def skip_paths() -> None:
-        """Record each path as one the scan could not read."""
+        """Record each path as one the host refused to read."""
         for name in skipped:
             ledger.record_skip(Path(name), OSError("unreadable"))
 
@@ -434,6 +470,39 @@ def test_skipped_paths_are_warned_about_without_failing_the_scan(
     assert _run(scan.target) == 0
 
     assert capsys.readouterr().err == f"Warning: {listed}\n"
+
+
+def test_warning_and_summary_escape_the_controls_of_names_from_the_image(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The warning and summary print an image name escaped, each on one line."""
+
+    def lose_named_sources() -> None:
+        """Skip a path and lose an artifact, both named with terminal controls."""
+        ledger.record_skip(Path(_NAME_WITH_CONTROLS), OSError("unreadable"))
+        ledger.record_artifact_failure(
+            "ghost_task", _NAME_WITH_CONTROLS, ValueError("bad")
+        )
+
+    scan.inventory = (
+        SourceRecord(
+            name="NTUSER.DAT",
+            owner=_NAME_WITH_CONTROLS,
+            status=SourceStatus.OPEN_FAILED,
+        ),
+    )
+    scan.while_scanning = lose_named_sources
+
+    assert _run(scan.target) == 2
+
+    escaped = "evil\\x1b[2J\\nforged line"
+    assert capsys.readouterr().err.endswith(
+        f"Warning: 1 path(s) could not be read and were skipped: {escaped}\n"
+        "Scan incomplete: 1 source(s) could not be read\n"
+        f"  NTUSER.DAT [{escaped}]: OPEN_FAILED\n"
+        "Scan incomplete: 1 check(s) or artifact(s) failed\n"
+        f"  ghost_task artifact {escaped}: ValueError: bad\n"
+    )
 
 
 def test_interrupted_scan_exits_130_without_a_report(scan: _StubScan) -> None:
@@ -473,15 +542,49 @@ def test_scan_that_raises_exits_one_with_the_error_on_stderr(
     scan.render.assert_not_called()
 
 
+def test_fatal_error_without_a_message_is_named_by_its_type(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An exception that carries no text is reported under the name of its class."""
+
+    def run_out_of_memory() -> None:
+        """Fail the way an exhausted host does, with no message."""
+        raise MemoryError
+
+    scan.while_scanning = run_out_of_memory
+
+    assert _run(scan.target) == 1
+
+    assert capsys.readouterr().err == f"Error: MemoryError\n{_TRACEBACK_HINT}"
+
+
+def test_fatal_error_reaches_stderr_with_its_controls_escaped(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A fatal error naming a file of the image with an ESC in it shows the escape."""
+
+    def fail_on_a_crafted_name() -> None:
+        """Fail with a message that carries a name taken from the image."""
+        raise ValueError(f"bad header in {_NAME_WITH_CONTROLS}")
+
+    scan.while_scanning = fail_on_a_crafted_name
+
+    assert _run(scan.target) == 1
+
+    assert capsys.readouterr().err == (
+        r"Error: bad header in evil\x1b[2J\nforged line" + f"\n{_TRACEBACK_HINT}"
+    )
+
+
 @pytest.mark.parametrize("option", ["profile", "mft", "bodyfile"])
-def test_option_naming_a_missing_file_exits_one_and_does_not_scan(
+def test_option_naming_a_missing_file_exits_one_before_scanning(
     scan: _StubScan,
     banner: MagicMock,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     option: str,
 ) -> None:
-    """A mistyped path stops the scan."""
+    """A mistyped path stops the run before the scan starts."""
     missing = tmp_path / "mistyped"
 
     assert _run(scan.target, f"--{option}", missing) == 1
@@ -506,10 +609,119 @@ def test_directory_given_as_a_profile_is_refused(
     scan.pipeline.assert_not_called()
 
 
-def test_workbook_without_an_output_file_exits_one_and_does_not_scan(
+def test_output_naming_a_folder_exits_one_before_scanning(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A report path that is a folder stops the run before the scan starts."""
+    assert _run(scan.target, "--format", "csv", "--output", tmp_path) == 1
+
+    assert capsys.readouterr().err == (
+        f"Error: --output is a directory: {tmp_path}\n{_TRACEBACK_HINT}"
+    )
+    assert scan.built_with is None
+
+
+def test_output_in_a_missing_folder_exits_one_before_scanning(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A report path whose folder is missing stops the run before the scan."""
+    output = tmp_path / "missing" / "report.csv"
+
+    assert _run(scan.target, "--output", output) == 1
+
+    assert capsys.readouterr().err == (
+        f"Error: --output directory does not exist: {output.parent}\n{_TRACEBACK_HINT}"
+    )
+    assert scan.built_with is None
+
+
+def _access_denying(path: Path, mode: int) -> Callable[[Path, int], bool]:
+    """Return a stand-in for os.access that denies one path the access named."""
+
+    def access(asked_path: Path, asked_mode: int) -> bool:
+        """Deny the arranged access to the arranged path and grant every other."""
+        return not (asked_path == path and asked_mode & mode)
+
+    return access
+
+
+@pytest.mark.parametrize(
+    "access_mode", [os.W_OK, os.X_OK], ids=["write denied", "search denied"]
+)
+def test_output_in_an_unwritable_folder_exits_one_before_scanning(
+    scan: _StubScan,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    access_mode: int,
+) -> None:
+    """A report path whose folder is unwritable stops the run before the scan."""
+    output = tmp_path / "report.csv"
+
+    with patch.object(os, "access", side_effect=_access_denying(tmp_path, access_mode)):
+        assert _run(scan.target, "--output", output) == 1
+
+    assert capsys.readouterr().err == (
+        f"Error: --output directory is unwritable: {tmp_path}\n{_TRACEBACK_HINT}"
+    )
+    assert scan.built_with is None
+
+
+def test_output_naming_an_unwritable_file_exits_one_before_scanning(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A report path that is an unwritable file stops the run before the scan."""
+    output = _file(tmp_path, "report.csv")
+
+    with patch.object(os, "access", side_effect=_access_denying(output, os.W_OK)):
+        assert _run(scan.target, "--output", output) == 1
+
+    assert capsys.readouterr().err == (
+        f"Error: --output file is unwritable: {output}\n{_TRACEBACK_HINT}"
+    )
+    assert scan.built_with is None
+
+
+def test_writable_output_file_in_an_unwritable_folder_is_accepted(
+    scan: _StubScan, tmp_path: Path
+) -> None:
+    """Overwriting an existing report file needs write access to that file alone."""
+    output = _file(tmp_path, "report.csv", "an earlier report\n")
+
+    with patch.object(os, "access", side_effect=_access_denying(tmp_path, os.W_OK)):
+        assert _run(scan.target, "--format", "csv", "--output", output) == 0
+
+    assert scan.render.call_args == call(ANY, "csv", output)
+
+
+@pytest.mark.skipif(
+    sys.version_info >= (3, 14), reason="Path.is_dir() returns False for any OSError"
+)
+def test_report_path_the_host_refuses_exits_one_before_scanning(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A report path the host refuses to look up stops the run before the scan."""
+    output = tmp_path / "locked" / "report.csv"
+    output.parent.mkdir()
+    refusal = PermissionError(errno.EACCES, "Permission denied", str(output))
+    look_up = Path.stat
+
+    def refuse_the_report_path(path: Path, **options: bool) -> os.stat_result:
+        """Refuse the report path, as a folder without search permission does."""
+        if path == output:
+            raise refusal
+        return look_up(path, **options)
+
+    with patch.object(Path, "stat", autospec=True, side_effect=refuse_the_report_path):
+        assert _run(scan.target, "--output", output) == 1
+
+    assert capsys.readouterr().err == f"Error: {refusal}\n{_TRACEBACK_HINT}"
+    assert scan.built_with is None
+
+
+def test_workbook_without_an_output_file_exits_one_before_scanning(
     scan: _StubScan, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A workbook cannot go to the console, which is said before the scan runs."""
+    """A workbook needs an output file, which is checked before the scan runs."""
     assert _run(scan.target, "--format", "xlsx") == 1
 
     assert capsys.readouterr().err == (
@@ -518,7 +730,7 @@ def test_workbook_without_an_output_file_exits_one_and_does_not_scan(
     assert scan.built_with is None
 
 
-def test_mft_for_a_timeline_that_is_switched_off_exits_one_and_does_not_scan(
+def test_mft_with_the_timeline_switched_off_exits_one_before_scanning(
     scan: _StubScan, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     """An $MFT only dates findings, so giving one with no timeline is refused."""
@@ -527,7 +739,8 @@ def test_mft_for_a_timeline_that_is_switched_off_exits_one_and_does_not_scan(
     assert _run(scan.target, "--mft", mft, "--no-timeline") == 1
 
     assert capsys.readouterr().err == (
-        f"Error: --mft cannot be combined with --no-timeline\n{_TRACEBACK_HINT}"
+        "Error: --mft needs the timeline, which --no-timeline switches off\n"
+        f"{_TRACEBACK_HINT}"
     )
     assert scan.built_with is None
 
@@ -535,7 +748,7 @@ def test_mft_for_a_timeline_that_is_switched_off_exits_one_and_does_not_scan(
 def test_metadata_file_of_another_platform_is_refused(
     scan: _StubScan, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """A metadata file that does not apply to the scanned platform is an error."""
+    """A metadata file of another platform is refused before the context is built."""
     bodyfile = _file(tmp_path, "bodyfile.txt")
 
     assert _run(scan.target, "--bodyfile", bodyfile) == 1
@@ -563,14 +776,45 @@ def test_metadata_option_shared_by_two_platforms_is_accepted_for_each(
 def test_missing_scan_target_exits_one(
     scan: _StubScan, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """A target that is not there is refused before any platform is asked."""
+    """A missing target is refused before any platform is asked."""
     missing = tmp_path / "no_such_image"
 
     assert _run(missing) == 1
 
     assert capsys.readouterr().err == (
-        f"Error: Scan target does not exist or cannot be read: {missing}\n"
+        f"Error: Scan target does not exist or is unreadable: {missing}\n"
         f"{_TRACEBACK_HINT}"
+    )
+    scan.detect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("refused"), RuntimeError("Symlink loop")], ids=["os", "loop"]
+)
+def test_target_whose_links_fail_to_resolve_is_probed_by_the_name_given(
+    scan: _StubScan, error: Exception
+) -> None:
+    """A target whose links resolve to an error is probed by the name given."""
+    with patch.object(Path, "resolve", side_effect=error):
+        assert _run(scan.target) == 0
+
+    assert scan.detect.call_args == call(scan.target, "")
+
+
+def test_scan_target_in_a_link_loop_exits_one(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A target link that points at itself is refused as an unreadable target."""
+    loop = tmp_path / "loop"
+    try:
+        loop.symlink_to(loop)
+    except OSError:
+        pytest.skip("this host refuses to create symbolic links")
+
+    assert _run(loop) == 1
+
+    assert capsys.readouterr().err == (
+        f"Error: Scan target does not exist or is unreadable: {loop}\n{_TRACEBACK_HINT}"
     )
     scan.detect.assert_not_called()
 
@@ -633,16 +877,32 @@ def test_help_is_shown_without_a_banner_or_a_scan(
     scan.pipeline.assert_not_called()
 
 
-def test_update_lolbins_refreshes_reference_data_and_does_not_scan(
+def test_package_runs_the_cli_as_a_module(capsys: pytest.CaptureFixture[str]) -> None:
+    """Running python -m pyrsistencesniper starts the same command line."""
+    with (
+        patch("sys.argv", ["pyrsistencesniper", "--help"]),
+        pytest.raises(SystemExit) as stop,
+    ):
+        runpy.run_module("pyrsistencesniper", run_name="__main__")
+
+    assert stop.value.code == 0
+    assert capsys.readouterr().out.startswith("usage: pyrsistencesniper ")
+
+
+def test_update_lolbins_refreshes_reference_data_and_exits_without_a_scan(
     scan: _StubScan, banner: MagicMock, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Each platform with reference data downloads it and the result is printed."""
+    """Each platform downloads its reference data and every result is printed."""
     scan.refresh.return_value = "Stub list: 3 names saved"
+    scan.other_refresh.return_value = "Other list: 5 names saved"
 
     assert _run("--update-lolbins") == 0
 
-    assert capsys.readouterr().out == "Stub list: 3 names saved\n"
+    assert capsys.readouterr().out == (
+        "Stub list: 3 names saved\nOther list: 5 names saved\n"
+    )
     scan.refresh.assert_called_once_with()
+    scan.other_refresh.assert_called_once_with()
     scan.pipeline.assert_not_called()
     banner.assert_not_called()
 
@@ -674,8 +934,67 @@ def test_list_checks_prints_every_check_once_and_no_banner(
     banner.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "buffering",
+    [_LINE_BUFFERED, _BUFFERED_UNTIL_THE_LAST_FLUSH],
+    ids=["a line fails to write", "the last flush fails"],
+)
+def test_check_listing_written_to_a_closed_pipe_exits_one(
+    capsys: pytest.CaptureFixture[str], buffering: int
+) -> None:
+    """A listing written to a closed pipe exits like every other fatal error."""
+    assert _run_into_a_closed_pipe("--list-checks", buffering=buffering) == 1
+
+    assert capsys.readouterr().err == _CLOSED_PIPE_FAILURE
+
+
+def test_interrupted_check_listing_exits_130() -> None:
+    """Ctrl-C during the check listing exits with the shell's interrupt code."""
+    with patch("pyrsistencesniper.cli.discover_plugins", side_effect=KeyboardInterrupt):
+        assert _run("--list-checks") == 130
+
+
+def _print_a_report(*_arguments: object) -> None:
+    """Write a report line to stdout, as rendering without --output does."""
+    sys.stdout.write("No findings.\n")
+
+
+def test_report_written_to_a_closed_pipe_exits_one(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A report written to a closed pipe exits like every other fatal error."""
+    scan.render.side_effect = _print_a_report
+
+    assert _run_into_a_closed_pipe(scan.target) == 1
+
+    assert capsys.readouterr().err == _CLOSED_PIPE_FAILURE
+
+
+def test_refresh_result_written_to_a_closed_pipe_exits_one(
+    scan: _StubScan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A refresh result written to a closed pipe exits like every other fatal error."""
+    scan.refresh.return_value = "Stub list: 3 names saved"
+
+    assert _run_into_a_closed_pipe("--update-lolbins") == 1
+
+    assert capsys.readouterr().err == _CLOSED_PIPE_FAILURE
+
+
+def test_scan_reporting_into_a_file_runs_without_a_stdout(
+    scan: _StubScan, tmp_path: Path
+) -> None:
+    """A run started with stdout closed writes its report into a file and exits 0."""
+    output = tmp_path / "out.csv"
+
+    with patch("sys.stdout", None):
+        assert _run(scan.target, "--format", "csv", "--output", output) == 0
+
+    assert scan.render.call_args == call(ANY, "csv", output)
+
+
 def test_linux_image_is_scanned_end_to_end_into_a_csv_file(tmp_path: Path) -> None:
-    """A Linux image yields Linux findings, under the hostname the image states."""
+    """A Linux image is reported under its own hostname, the missing programs first."""
     root = _linux_root(tmp_path)
     report = tmp_path / "out.csv"
 
@@ -683,7 +1002,6 @@ def test_linux_image_is_scanned_end_to_end_into_a_csv_file(tmp_path: Path) -> No
 
     with report.open(encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle))
-    # The tree holds no programs, which the report states ahead of the finding.
     assert [
         (row["Severity"], row["Check ID"], row["Value"], row["Hostname"])
         for row in rows
@@ -710,28 +1028,33 @@ def test_mft_is_refused_for_a_linux_image(
 def test_target_of_no_known_system_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """An empty directory is not guessed at; the analyst is told to name the system."""
+    """An empty directory exits 1 with the platform choice's refusal as its error."""
+    with pytest.raises(UnknownPlatformError) as refusal:
+        detect_platform(tmp_path)
+
     assert _run(tmp_path) == 1
 
-    assert capsys.readouterr().err.startswith(
-        f"Error: Cannot tell which operating system '{tmp_path}' holds."
-    )
+    assert capsys.readouterr().err == f"Error: {refusal.value}\n{_TRACEBACK_HINT}"
 
 
-def test_empty_windows_image_is_an_incomplete_scan_not_a_clean_host(
+def test_empty_windows_image_exits_two_with_each_machine_hive_named(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Nothing was read, so success would let a mistyped path pass for a clean host."""
+    """An empty image exits 2, which tells a mistyped path apart from a clean host."""
     assert _run(tmp_path, "--os", "windows", "--format", "csv") == 2
 
     captured = capsys.readouterr()
     assert captured.err == (
-        "Scan incomplete: 2 source(s) could not be read\n"
+        "Scan incomplete: 4 source(s) could not be read\n"
+        "  DEFAULT: NOT_COLLECTED\n"
+        "  SAM: NOT_COLLECTED\n"
         "  SOFTWARE: NOT_COLLECTED\n"
         "  SYSTEM: NOT_COLLECTED\n"
     )
     rows = list(csv.DictReader(captured.out.splitlines()))
     assert [(row["Severity"], row["Path"]) for row in rows] == [
+        ("ERROR", "DEFAULT"),
+        ("ERROR", "SAM"),
         ("ERROR", "SOFTWARE"),
         ("ERROR", "SYSTEM"),
     ]

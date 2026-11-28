@@ -1,4 +1,4 @@
-"""Tests for the row shaping every report format shares: cells, flags and gaps."""
+"""Tests for the row shaping every report format shares: cells and gaps."""
 
 from __future__ import annotations
 
@@ -18,32 +18,28 @@ from pyrsistencesniper.core.models import (
 from pyrsistencesniper.output.rows import (
     COLUMNS,
     finding_row,
-    flags,
-    integrity_rows,
+    gap_rows,
     report_rows,
     sanitize_cell,
 )
 
 _REPLACEMENT = "\ufffd"
-
-# A non-UTF-8 filename in the image reaches a finding as a lone surrogate via
-# surrogateescape, which is routine when a Windows image is mounted on Linux.
-_LONE_SURROGATE = chr(0xDCFF)
+_SURROGATE_ESCAPED_BYTE = b"\xff".decode("utf-8", "surrogateescape")
 
 
-def _gap_rows(
+def _gap_rows_of(
     inventory: tuple[SourceRecord, ...] = (),
     failures: tuple[CheckFailure, ...] = (),
     hostname: str = "",
 ) -> list[dict[str, Any]]:
-    """Build the rows a renderer would emit for what one scan lost."""
-    return integrity_rows(
+    """Build the rows a renderer would emit for one scan's gaps."""
+    return gap_rows(
         ScanReport(inventory=inventory, failures=failures, hostname=hostname)
     )
 
 
 def test_change_columns_follow_severity() -> None:
-    """Reports place change time beside severity, so column order is a contract."""
+    """The three change columns follow Severity, in this order."""
     fields = list(COLUMNS)
     after_severity = fields[fields.index("severity") + 1 :][:3]
 
@@ -65,14 +61,17 @@ def test_change_columns_follow_severity() -> None:
         ("\r=CMD()", "'\r=CMD()"),
         ("\n=CMD()", "'\n=CMD()"),
         (" =CMD()", "' =CMD()"),
+        ("\tcalc.exe", "\tcalc.exe"),
         ("explorer.exe", "explorer.exe"),
         ("a=b", "a=b"),
         ("", ""),
         (42, "42"),
         (False, "False"),
         ("C:\\evil\x01.exe", f"C:\\evil{_REPLACEMENT}.exe"),
-        (f"evil{_LONE_SURROGATE}.exe", f"evil{_REPLACEMENT}.exe"),
-        (f"\x00={_LONE_SURROGATE}", f"{_REPLACEMENT}={_REPLACEMENT}"),
+        (f"evil{_SURROGATE_ESCAPED_BYTE}.exe", f"evil{_REPLACEMENT}.exe"),
+        (f"\x00={_SURROGATE_ESCAPED_BYTE}", f"{_REPLACEMENT}={_REPLACEMENT}"),
+        (f"evil{chr(0xFFFE)}.exe", f"evil{_REPLACEMENT}.exe"),
+        (f"evil{chr(0xFFFF)}.exe", f"evil{_REPLACEMENT}.exe"),
     ],
 )
 def test_sanitize_cell_quotes_formulas_and_replaces_rejected_characters(
@@ -106,60 +105,25 @@ def test_finding_row_flattens_each_field_into_one_cell(
 
 
 def test_finding_row_holds_exactly_the_report_columns() -> None:
-    """Fields a report does not show, such as the command line, stay out of the row."""
+    """The row holds the report columns alone, command line and target left out."""
     row = finding_row(Finding(command="cmd.exe /c evil", resolve_target="evil.exe"))
 
     assert list(row) == list(COLUMNS)
 
 
-@pytest.mark.parametrize(
-    ("resolved", "expected"),
-    [
-        pytest.param({}, "", id="nothing resolved"),
-        pytest.param({"exists": False}, "NOT_FOUND", id="resolution came back empty"),
-        pytest.param({"exists": True, "is_lolbin": True}, "LOLBin", id="one flag"),
-        pytest.param(
-            {
-                "is_lolbin": False,
-                "is_builtin": False,
-                "is_in_os_directory": False,
-                "exists": True,
-            },
-            "",
-            id="present, plain binary",
-        ),
-        pytest.param(
-            {
-                "is_lolbin": True,
-                "is_builtin": True,
-                "is_in_os_directory": True,
-                "exists": False,
-            },
-            "LOLBin, Builtin, OS_DIR, NOT_FOUND",
-            id="every flag, in column order",
-        ),
-    ],
-)
-def test_flags_name_what_resolution_established(
-    resolved: dict[str, bool], expected: str
-) -> None:
-    """NOT_FOUND is claimed only for a target that was looked for and is missing."""
-    assert flags(Finding(**resolved)) == expected
-
-
-def test_integrity_rows_are_empty_for_a_clean_scan() -> None:
-    """A scan that read everything adds no row about itself."""
+def test_gap_rows_are_empty_for_a_clean_scan() -> None:
+    """A scan that lost no source it needs adds no row about itself."""
     inventory = (
         SourceRecord(name="SOFTWARE", status=SourceStatus.OPENED),
         SourceRecord(name="SAM", status=SourceStatus.NOT_COLLECTED),
     )
 
-    assert _gap_rows(inventory) == []
+    assert _gap_rows_of(inventory) == []
 
 
 def test_failed_check_row_fills_only_what_a_gap_can_know() -> None:
     """A gap row has the findings' columns and claims no access, target or flag."""
-    (row,) = _gap_rows(
+    (row,) = _gap_rows_of(
         failures=(CheckFailure(check_id="run_keys", error="OSError: bad cell"),),
         hostname="HOST",
     )
@@ -179,7 +143,7 @@ def test_failed_check_row_fills_only_what_a_gap_can_know() -> None:
 
 def test_lost_artifact_row_splits_the_artifact_from_its_check() -> None:
     """The check and the file it lost land in their own columns."""
-    (row,) = _gap_rows(
+    (row,) = _gap_rows_of(
         failures=(
             CheckFailure(
                 check_id="scheduled_tasks", artifact=r"C:\Tasks\Bad", error="boom"
@@ -205,7 +169,7 @@ def test_lost_source_row_names_the_owner_and_says_what_was_lost() -> None:
         loss="Checks reading this hive produced nothing.",
     )
 
-    (row,) = _gap_rows((source,))
+    (row,) = _gap_rows_of((source,))
 
     assert (row["severity"], row["path"], row["value"], row["description"]) == (
         "ERROR",
@@ -216,12 +180,12 @@ def test_lost_source_row_names_the_owner_and_says_what_was_lost() -> None:
 
 
 def test_uncollected_essential_source_row_states_the_status_alone() -> None:
-    """A source the image never held has no error text to invent."""
+    """A source missing from the image shows its status with no error text."""
     source = SourceRecord(
         name="SYSTEM", status=SourceStatus.NOT_COLLECTED, essential=True
     )
 
-    (row,) = _gap_rows((source,))
+    (row,) = _gap_rows_of((source,))
 
     assert (row["path"], row["value"]) == ("SYSTEM", "NOT_COLLECTED")
 
@@ -235,7 +199,7 @@ def test_caveat_of_a_source_that_was_read_gets_its_own_row() -> None:
         caveat_detail="Recent writes may be missing.",
     )
 
-    (row,) = _gap_rows((source,))
+    (row,) = _gap_rows_of((source,))
 
     assert (row["severity"], row["path"], row["value"], row["description"]) == (
         "ERROR",
@@ -245,7 +209,7 @@ def test_caveat_of_a_source_that_was_read_gets_its_own_row() -> None:
     )
 
 
-def test_caveat_of_a_source_that_never_opened_is_not_reported_twice() -> None:
+def test_caveat_of_a_source_that_failed_to_open_adds_no_row() -> None:
     """An unread source is reported once, as lost; its caveat adds no row."""
     source = SourceRecord(
         name="SYSTEM",
@@ -253,11 +217,11 @@ def test_caveat_of_a_source_that_never_opened_is_not_reported_twice() -> None:
         caveat="Uncommitted transactions",
     )
 
-    assert [row["value"] for row in _gap_rows((source,))] == ["OPEN_FAILED"]
+    assert [row["value"] for row in _gap_rows_of((source,))] == ["OPEN_FAILED"]
 
 
-def test_integrity_rows_put_lost_coverage_before_caveats() -> None:
-    """What the scan could not read leads the table, ahead of the softer caveat."""
+def test_gap_rows_put_lost_coverage_before_caveats() -> None:
+    """Lost sources lead, then failed checks, then the caveats of sources read."""
     inventory = (
         SourceRecord(
             name="SOFTWARE",
@@ -268,7 +232,7 @@ def test_integrity_rows_put_lost_coverage_before_caveats() -> None:
     )
     failures = (CheckFailure(check_id="run_keys", error="boom"),)
 
-    values = [row["value"] for row in _gap_rows(inventory, failures)]
+    values = [row["value"] for row in _gap_rows_of(inventory, failures)]
 
     assert values == ["OPEN_FAILED", "boom", "Uncommitted transactions"]
 

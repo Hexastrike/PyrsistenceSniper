@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 import struct
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO
 
@@ -27,34 +28,33 @@ _STATE_FILES: tuple[str, ...] = (
     rf"{_DOWNLOADER_DIRECTORY}\qmgr1.dat",
 )
 
-# The queue manager serialises each job as a 16-byte job id followed by counted
-# UTF-16 strings: display name, description, notification program, notification
-# parameters, owner SID. The owner SID is the anchor, because BITS writes the
-# same record shape into the ESE database of Windows 10 and later and into the
-# legacy qmgr*.dat queues. The four fields before it are walked backwards.
-_FIELDS_BEFORE_OWNER = 4
+_STRING_ENCODING = "utf-16-le"
+_UTF16_UNIT_BYTES = 2
+_NUL_UNIT = "\x00".encode(_STRING_ENCODING)
+_LENGTH_FIELD = struct.Struct("<I")
+# Below 65536, so a length's high half is the zero unit the backward walk stops at.
+_MAX_STRING_UNITS = 8192
+_MIN_COUNTED_STRING_BYTES = _LENGTH_FIELD.size + _UTF16_UNIT_BYTES
+_MAX_COUNTED_STRING_BYTES = _LENGTH_FIELD.size + _UTF16_UNIT_BYTES * _MAX_STRING_UNITS
+_SID_PREFIX = "S-1-"
+_MAX_SUB_AUTHORITIES = 15
+_LONGEST_SID = _SID_PREFIX + "0xFFFFFFFFFFFF" + "-4294967295" * _MAX_SUB_AUTHORITIES
+_MAX_SID_UNITS = len(_LONGEST_SID + "\x00")
+_OWNER_SID_PATTERN = re.compile(re.escape(_SID_PREFIX.encode(_STRING_ENCODING)))
 _JOB_ID_SIZE = 16
-# The shortest field a record can hold: a four-byte length and a bare terminator.
-_MIN_FIELD_BYTES = 6
-_UTF16_TERMINATOR = b"\x00\x00"
-_OWNER_SID_PATTERN = re.compile(rb"S\x00-\x001\x00-\x00")
+_STRINGS_BEFORE_OWNER = 4
+_MAX_RECORD_BYTES = (
+    _JOB_ID_SIZE
+    + _STRINGS_BEFORE_OWNER * _MAX_COUNTED_STRING_BYTES
+    + _LENGTH_FIELD.size
+    + _UTF16_UNIT_BYTES * _MAX_SID_UNITS
+)
 
-# No BITS string approaches this, and staying below 65536 is what makes the
-# backward walk unambiguous: the high half of a length field is always zero.
-_MAX_STRING_CHARS = 8192
-
-# The state file is read in overlapping windows, so a large one costs the scan
-# time but not memory. The overlap exceeds the longest record a scan can read.
 _WINDOW_BYTES = 4 * 1024 * 1024
-_OVERLAP_BYTES = 256 * 1024
-# A state file is a few megabytes. Anchors laid over filler cost seconds per
-# hundred megabytes to refuse, so the scan of one file stops at this size.
-_MAX_STATE_BYTES = 128 * 1024 * 1024
-# Only jobs that carry a command count, so a queue padded with ordinary
-# transfers cannot use the bound up before the one job that matters is reached.
+_MAX_STATE_FILE_BYTES = 128 * 1024 * 1024
 _MAX_COMMAND_JOBS = 10_000
 
-_SYSTEM_OWNER_SIDS = frozenset({"S-1-5-18", "S-1-5-19", "S-1-5-20"})
+_SERVICE_ACCOUNT_SIDS = frozenset({"S-1-5-18", "S-1-5-19", "S-1-5-20"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,59 +67,56 @@ class _BitsJob:
     owner: str
 
 
-def _counted_string_at(data: bytes, length_offset: int) -> str | None:
+def _counted_string_at(window: bytes, length_offset: int, max_units: int) -> str | None:
     """Read the counted UTF-16 string whose length field starts at an offset."""
-    if length_offset < 0 or length_offset + 4 > len(data):
+    if length_offset < 0:
         return None
-    length: int = struct.unpack_from("<I", data, length_offset)[0]
-    if length < 1 or length > _MAX_STRING_CHARS:
+    units: int = _LENGTH_FIELD.unpack_from(window, length_offset)[0]
+    if not 0 < units <= max_units:
         return None
-    end = length_offset + 4 + 2 * length
-    if end > len(data):
+    start = length_offset + _LENGTH_FIELD.size
+    end = start + _UTF16_UNIT_BYTES * units
+    if end > len(window) or window[end - _UTF16_UNIT_BYTES : end] != _NUL_UNIT:
         return None
-    raw = data[length_offset + 4 : end]
-    if raw[-2:] != _UTF16_TERMINATOR:
-        return None
-    text = raw[:-2].decode("utf-16-le", "replace")
-    if "\x00" in text:
-        return None
-    return text
+    text = window[start : end - _UTF16_UNIT_BYTES].decode(_STRING_ENCODING, "replace")
+    return None if "\x00" in text else text
 
 
-def _counted_string_before(data: bytes, end: int) -> tuple[str, int] | None:
-    """Read the counted string ending at an offset, and where its length field is."""
-    if end < _MIN_FIELD_BYTES or data[end - 2 : end] != _UTF16_TERMINATOR:
+def _counted_string_before(window: bytes, end: int) -> tuple[str, int] | None:
+    """Read the counted string ending at an offset, with the offset of its length."""
+    if (
+        end < _MIN_COUNTED_STRING_BYTES
+        or window[end - _UTF16_UNIT_BYTES : end] != _NUL_UNIT
+    ):
         return None
-    position = end - 4
-    limit = max(0, end - 2 * _MAX_STRING_CHARS)
-    while position >= limit and data[position : position + 2] != _UTF16_TERMINATOR:
-        position -= 2
-    if position < limit:
-        return None
-    length_offset = position - 2
-    text = _counted_string_at(data, length_offset)
-    if text is None or len(text) + 1 != (end - length_offset - 4) // 2:
-        return None
-    return text, length_offset
+    nearest = end - _MIN_COUNTED_STRING_BYTES + _UTF16_UNIT_BYTES
+    farthest = max(0, end - _MAX_COUNTED_STRING_BYTES + _UTF16_UNIT_BYTES)
+    for high_half in range(nearest, farthest - 1, -_UTF16_UNIT_BYTES):
+        if window[high_half : high_half + _UTF16_UNIT_BYTES] == _NUL_UNIT:
+            length_offset = high_half - _UTF16_UNIT_BYTES
+            text = _counted_string_at(window, length_offset, _MAX_STRING_UNITS)
+            return None if text is None else (text, length_offset)
+    return None
 
 
-def _job_before_owner(data: bytes, owner_start: int) -> _BitsJob | None:
+def _job_before_owner(window: bytes, owner_start: int) -> _BitsJob | None:
     """Recover the job record whose owner SID string begins at an offset."""
-    owner = _counted_string_at(data, owner_start - 4)
+    owner_length_offset = owner_start - _LENGTH_FIELD.size
+    owner = _counted_string_at(window, owner_length_offset, _MAX_SID_UNITS)
     if owner is None:
         return None
-    fields: list[str] = []
-    end = owner_start - 4
-    for _ in range(_FIELDS_BEFORE_OWNER):
-        recovered = _counted_string_before(data, end)
+    strings: list[str] = []
+    end = owner_length_offset
+    for _ in range(_STRINGS_BEFORE_OWNER):
+        recovered = _counted_string_before(window, end)
         if recovered is None:
             return None
         text, end = recovered
-        fields.append(text)
+        strings.append(text)
     if end < _JOB_ID_SIZE:
         return None
-    parameters, program, _description, _display_name = fields
-    job_id = uuid.UUID(bytes_le=data[end - _JOB_ID_SIZE : end])
+    parameters, program, _description, _display_name = strings
+    job_id = uuid.UUID(bytes_le=window[end - _JOB_ID_SIZE : end])
     return _BitsJob(
         job_id=f"{{{str(job_id).upper()}}}",
         program=program,
@@ -129,26 +126,33 @@ def _job_before_owner(data: bytes, owner_start: int) -> _BitsJob | None:
 
 
 def _state_windows(handle: BinaryIO) -> Iterator[bytes]:
-    """Yield overlapping windows of a state file, up to the byte bound."""
-    remaining = _MAX_STATE_BYTES
+    """Yield bounded windows of a state file, overlapping by the longest record."""
+    remaining = _MAX_STATE_FILE_BYTES
     window = b""
     while remaining > 0:
         block = handle.read(min(_WINDOW_BYTES, remaining))
         if not block:
             return
         remaining -= len(block)
-        # The tail of the last window is kept so a record on a boundary is whole.
-        window = window[-_OVERLAP_BYTES:] + block
+        window = window[-_MAX_RECORD_BYTES:] + block
         yield window
 
 
 def _queued_jobs(handle: BinaryIO) -> Iterator[_BitsJob]:
-    """Yield every job record whose owner SID and preceding fields validate."""
+    """Yield every job record whose owner SID and the strings before it validate."""
     for window in _state_windows(handle):
         for match in _OWNER_SID_PATTERN.finditer(window):
             job = _job_before_owner(window, match.start())
             if job is not None:
                 yield job
+
+
+def _opens_with_program(parameters: str, program: str) -> bool:
+    """Tell whether parameters begin with the program, bare or in double quotes."""
+    if parameters.startswith('"'):
+        quoted_head = parameters[1:].partition('"')[0]
+        return quoted_head.lower() == program.lower()
+    return parameters.lower().startswith(program.lower())
 
 
 def _notification_command(job: _BitsJob) -> str:
@@ -157,9 +161,20 @@ def _notification_command(job: _BitsJob) -> str:
     if not program:
         return ""
     parameters = job.parameters.strip()
-    if not parameters or parameters.lower().startswith(program.lower()):
+    if not parameters or _opens_with_program(parameters, program):
         return parameters or program
     return f"{program} {parameters}"
+
+
+def _distinct_commands(jobs: Iterable[_BitsJob]) -> Iterator[tuple[_BitsJob, str]]:
+    """Pair each command job with its command, once per id, program and parameters."""
+    seen: set[tuple[str, str, str]] = set()
+    for job in jobs:
+        command = _notification_command(job)
+        identity = (job.job_id, job.program, job.parameters)
+        if command and identity not in seen:
+            seen.add(identity)
+            yield job, command
 
 
 @register_plugin
@@ -185,7 +200,7 @@ class BitsNotifyCommand(WindowsPlugin):
                 value=command,
                 access=(
                     AccessLevel.SYSTEM
-                    if job.owner in _SYSTEM_OWNER_SIDS
+                    if job.owner in _SERVICE_ACCOUNT_SIDS
                     else AccessLevel.USER
                 ),
                 resolve_target=job.program,
@@ -195,33 +210,23 @@ class BitsNotifyCommand(WindowsPlugin):
             for job, command in self._command_jobs(state_file)
         ]
 
-    # The database keeps superseded copies of a page and the windows overlap, so
-    # one job is met more than once and is reported once.
     def _command_jobs(self, state_file: str) -> Iterator[tuple[_BitsJob, str]]:
         """Yield each distinct job of a state file that runs a command, bounded."""
-        host_path = self.filesystem.resolve(state_file)
+        host_path = self.filesystem.resolve_file(state_file)
         if host_path is None:
             return
-        seen: set[tuple[str, str, str]] = set()
         try:
             with io_path(host_path).open("rb") as handle:
-                for job in _queued_jobs(handle):
-                    command = _notification_command(job)
-                    identity = (job.job_id, job.program, job.parameters)
-                    if not command or identity in seen:
-                        continue
-                    if len(seen) == _MAX_COMMAND_JOBS:
-                        self._record_cut(
-                            state_file,
-                            f"stopped after {_MAX_COMMAND_JOBS} jobs that carry a "
-                            "command",
-                        )
-                        return
-                    seen.add(identity)
-                    yield job, command
-                if handle.read(1):
+                commands = _distinct_commands(_queued_jobs(handle))
+                yield from itertools.islice(commands, _MAX_COMMAND_JOBS)
+                if next(commands, None) is not None:
                     self._record_cut(
-                        state_file, f"stopped after {_MAX_STATE_BYTES} bytes"
+                        state_file,
+                        f"stopped after {_MAX_COMMAND_JOBS} jobs that carry a command",
+                    )
+                elif handle.read(1):
+                    self._record_cut(
+                        state_file, f"stopped after {_MAX_STATE_FILE_BYTES} bytes"
                     )
         except OSError as error:
             record_artifact_failure(self.definition.id, state_file, error)
@@ -231,5 +236,5 @@ class BitsNotifyCommand(WindowsPlugin):
         record_artifact_failure(
             self.definition.id,
             state_file,
-            f"{reason}; the rest of the queue was not examined",
+            f"{reason}, and the rest of the queue was left unread",
         )

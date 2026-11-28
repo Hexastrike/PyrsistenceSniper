@@ -2,73 +2,117 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import ClassVar
 
 from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
-from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
+from pyrsistencesniper.windows.context import WindowsContext
+from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget, read_targets
+from pyrsistencesniper.windows.paths import ascii_upper
 from pyrsistencesniper.windows.registry import registry_value_strings
 
-_COR_VARIABLES = ("COR_PROFILER", "COR_PROFILER_PATH", "COR_ENABLE_PROFILING")
-_CORECLR_VARIABLES = (
+COR_PROFILER_VARIABLES: tuple[str, ...] = (
+    "COR_PROFILER",
+    "COR_PROFILER_PATH",
+    "COR_PROFILER_PATH_32",
+    "COR_PROFILER_PATH_64",
+    "COR_ENABLE_PROFILING",
+)
+_CORECLR_NOTIFICATION_PROFILER_LISTS: tuple[str, ...] = (
+    "CORECLR_NOTIFICATION_PROFILERS",
+    "CORECLR_NOTIFICATION_PROFILERS_32",
+    "CORECLR_NOTIFICATION_PROFILERS_64",
+    "CORECLR_NOTIFICATION_PROFILERS_ARM32",
+    "CORECLR_NOTIFICATION_PROFILERS_ARM64",
+)
+_CORECLR_VARIABLES: tuple[str, ...] = (
     "CORECLR_PROFILER",
     "CORECLR_PROFILER_PATH",
+    "CORECLR_PROFILER_PATH_32",
+    "CORECLR_PROFILER_PATH_64",
+    "CORECLR_PROFILER_PATH_ARM32",
+    "CORECLR_PROFILER_PATH_ARM64",
     "CORECLR_ENABLE_PROFILING",
+    *_CORECLR_NOTIFICATION_PROFILER_LISTS,
+    "CORECLR_ENABLE_NOTIFICATION_PROFILERS",
 )
-_SERVICE_ENVIRONMENT_VALUE = "Environment"
 
 
 def _environment_assignments(raw_value: object) -> dict[str, str]:
-    """Map each variable a service Environment block sets, name folded, to its value."""
+    """Map the variables a service Environment block sets, by ASCII upper-case name."""
     assignments: dict[str, str] = {}
     for entry in registry_value_strings(raw_value):
         name, separator, value = entry.partition("=")
-        if separator and name.strip() and value.strip():
-            assignments.setdefault(name.strip().casefold(), value.strip())
+        value = value.strip()
+        if separator and name and value:
+            assignments.setdefault(ascii_upper(name), value)
     return assignments
 
 
-# The machine and the per-user Environment keys are plain values and are read
-# as declared targets. A service's variables are the NAME=VALUE strings of one
-# multi-string value, which no target can select by name, so they are read here.
+def service_environments(
+    context: WindowsContext,
+) -> Iterator[tuple[str, dict[str, str]]]:
+    """Yield the reported path and the variables of each service's Environment value."""
+    for service_name, service in context.services():
+        yield (
+            rf"{context.service_path(service_name)}\Environment",
+            _environment_assignments(service.get("Environment")),
+        )
+
+
 class _ProfilerVariables(WindowsPlugin):
-    """Base for one runtime's profiler variables: adds those set for one service."""
+    """Base of the profiler checks: the Environment keys, then each service's block."""
 
     variables: ClassVar[tuple[str, ...]]
+    profiler_lists: ClassVar[tuple[str, ...]] = ()
 
     def run(self) -> list[Finding]:
         """Report the declared Environment keys, then every service's own block."""
-        return [*super().run(), *self._service_findings()]
-
-    def _service_findings(self) -> list[Finding]:
-        """Report the variables the service control manager sets for one service."""
         findings: list[Finding] = []
-        for service_name, service in self.context.services():
-            assignments = _environment_assignments(
-                service.get(_SERVICE_ENVIRONMENT_VALUE)
-            )
-            block_path = (
-                f"{self.context.service_path(service_name)}"
-                f"\\{_SERVICE_ENVIRONMENT_VALUE}"
-            )
+        for hit in read_targets(self.definition.targets, self.context):
+            variable = hit.path.rpartition("\\")[2]
             findings.extend(
-                self.make_finding(
-                    path=f"{block_path}\\{variable}",
-                    value=assignments[variable.casefold()],
-                    access=AccessLevel.SYSTEM,
-                )
-                for variable in self.variables
-                if variable.casefold() in assignments
+                self._variable_findings(hit.path, variable, hit.value, hit.access)
             )
+        for block_path, assignments in service_environments(self.context):
+            for variable in self.variables:
+                if variable in assignments:
+                    findings.extend(
+                        self._variable_findings(
+                            f"{block_path}\\{variable}",
+                            variable,
+                            assignments[variable],
+                            AccessLevel.SYSTEM,
+                        )
+                    )
         return findings
+
+    def _variable_findings(
+        self, path: str, variable: str, text: str, access: AccessLevel
+    ) -> list[Finding]:
+        """Report a variable as one row, and a profiler list as one row per entry."""
+        if variable not in self.profiler_lists:
+            return [self.make_finding(path=path, value=text, access=access)]
+        return [
+            self.make_finding(
+                path=path,
+                value=entry.strip(),
+                access=access,
+                command="",
+                resolve_target=entry.partition("=")[0].strip(),
+            )
+            for entry in text.split(";")
+            if entry.strip()
+        ]
 
 
 @register_plugin
 class CorProfiler(_ProfilerVariables):
     """Reports the COR_ profiler variables of the machine, services and users."""
 
-    variables = _COR_VARIABLES
+    variables = COR_PROFILER_VARIABLES
     definition = CheckDefinition(
         id="cor_profiler",
         technique=".NET CLR Profiler Hijack",
@@ -82,12 +126,12 @@ class CorProfiler(_ProfilerVariables):
         targets=(
             RegistryTarget(
                 path=r"SYSTEM\{controlset}\Control\Session Manager\Environment",
-                values=_COR_VARIABLES,
+                values=COR_PROFILER_VARIABLES,
                 scope=HiveScope.HKLM,
             ),
             RegistryTarget(
-                path=r"Environment",
-                values=_COR_VARIABLES,
+                path="Environment",
+                values=COR_PROFILER_VARIABLES,
                 scope=HiveScope.HKU,
             ),
         ),
@@ -99,14 +143,16 @@ class CoreClrProfiler(_ProfilerVariables):
     """Reports the CORECLR_ profiler variables of the machine, services and users."""
 
     variables = _CORECLR_VARIABLES
+    profiler_lists = _CORECLR_NOTIFICATION_PROFILER_LISTS
     definition = CheckDefinition(
         id="coreclr_profiler",
         technique=".NET Core CLR Profiler Hijack",
         mitre_id="T1574.012",
         description=(
-            "CORECLR_PROFILER environment variables name a profiler DLL the .NET "
-            "Core/5+ runtime loads into every managed process that inherits them, set "
-            "machine-wide, per user or per service."
+            "CORECLR_PROFILER and CORECLR_NOTIFICATION_PROFILERS environment "
+            "variables name profiler DLLs the .NET Core/5+ runtime loads into every "
+            "managed process that inherits them, set machine-wide, per user or per "
+            "service."
         ),
         targets=(
             RegistryTarget(
@@ -115,7 +161,7 @@ class CoreClrProfiler(_ProfilerVariables):
                 scope=HiveScope.HKLM,
             ),
             RegistryTarget(
-                path=r"Environment",
+                path="Environment",
                 values=_CORECLR_VARIABLES,
                 scope=HiveScope.HKU,
             ),

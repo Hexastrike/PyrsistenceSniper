@@ -13,7 +13,6 @@ from pyrsistencesniper.core.models import (
     SourceStatus,
 )
 
-# The finding fields a report shows, in column order, with their headings.
 COLUMNS: dict[str, str] = {
     "path": "Path",
     "value": "Value",
@@ -40,68 +39,52 @@ COLUMNS: dict[str, str] = {
 
 ERROR_LEVEL = "ERROR"
 
-_READ_STATUSES = frozenset({SourceStatus.OPENED, SourceStatus.REPAIRED})
-
-_CHECK_FAILED = "Check failed and produced nothing, so its findings are missing."
-_ARTIFACT_LOST = "Could not be read in full, so findings from it may be missing."
-
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
-_ILLEGAL_SPREADSHEET_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]")
+_FORMULA_TRIGGERS = ("=", "+", "-", "@")
+_XML_ILLEGAL_CHARACTERS = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
+)
 
 
-# Findings carry attacker-controlled registry data: an unquoted leading formula
-# trigger makes the report executable, and a control character the spreadsheet
-# formats reject corrupts the whole workbook after a successful scan. Lone
-# surrogates are replaced for the same reason and are worse: openpyxl accepts
-# them, so the scan reports success and leaves a workbook nothing can open.
-def sanitize_cell(value: object) -> str:
-    """Quote formula triggers and replace rejected control characters."""
-    text = _ILLEGAL_SPREADSHEET_CHARS.sub("�", str(value))
-    stripped = text.lstrip()
-    if stripped and stripped[0] in _FORMULA_PREFIXES:
+def sanitize_cell(cell: object) -> str:
+    """Return a cell's text, XML-illegal characters replaced and a formula quoted."""
+    text = _XML_ILLEGAL_CHARACTERS.sub("\ufffd", str(cell))
+    if text.lstrip().startswith(_FORMULA_TRIGGERS):
         return f"'{text}"
     return text
 
 
-# Unresolved fields stay empty, so a report tells "not checked" apart from
-# "checked and absent".
+def _cell(field_value: object) -> object:
+    """Return a field as a row holds it: enum by value, tuple joined, None empty."""
+    if isinstance(field_value, enum.Enum):
+        return field_value.value
+    if isinstance(field_value, tuple):
+        return " | ".join(field_value)
+    if field_value is None:
+        return ""
+    return field_value
+
+
 def finding_row(finding: Finding) -> dict[str, Any]:
     """Flatten a finding into one row keyed by column field."""
-    row: dict[str, Any] = {}
-    for name in COLUMNS:
-        raw = getattr(finding, name)
-        if isinstance(raw, enum.Enum):
-            row[name] = raw.value
-        elif isinstance(raw, tuple):
-            row[name] = " | ".join(raw)
-        elif raw is None:
-            row[name] = ""
-        else:
-            row[name] = raw
-    return row
+    return {name: _cell(getattr(finding, name)) for name in COLUMNS}
 
 
-def _integrity_row(level: str, hostname: str, **cells: str) -> dict[str, Any]:
-    """Build one row with every findings column present and only known cells set."""
-    row: dict[str, Any] = dict.fromkeys(COLUMNS, "")
-    row.update(
-        cells,
-        severity=level,
-        hostname=hostname,
-        change_evidence=ChangeEvidence.NOT_APPLICABLE.value,
-    )
-    return row
+def _gap_row(hostname: str, **cells: str) -> dict[str, Any]:
+    """Build an ERROR row with every findings column present, only known cells set."""
+    return {
+        **dict.fromkeys(COLUMNS, ""),
+        **cells,
+        "severity": ERROR_LEVEL,
+        "hostname": hostname,
+        "change_evidence": ChangeEvidence.NOT_APPLICABLE.value,
+    }
 
 
-# Scan gaps are shaped into rows here. As findings they would pass allow rules
-# and --min-severity, either of which could hide a gap, and they would have to
-# state an access level, which a gap does not have.
-def integrity_rows(report: ScanReport) -> list[dict[str, Any]]:
+def gap_rows(report: ScanReport) -> list[dict[str, Any]]:
     """Shape what the scan lost, then what it must caveat, into report rows."""
     hostname = report.hostname
-    rows = [
-        _integrity_row(
-            ERROR_LEVEL,
+    lost_sources = [
+        _gap_row(
             hostname,
             path=record.label,
             value=record.outcome,
@@ -109,51 +92,37 @@ def integrity_rows(report: ScanReport) -> list[dict[str, Any]]:
         )
         for record in report.lost_sources
     ]
-    rows.extend(
-        _integrity_row(
-            ERROR_LEVEL,
+    failures = [
+        _gap_row(
             hostname,
             path=failure.artifact,
             value=failure.error,
             check_id=failure.check_id,
-            description=_ARTIFACT_LOST if failure.artifact else _CHECK_FAILED,
+            description=(
+                "Could not be read in full, so findings from it may be missing."
+                if failure.artifact
+                else "Check failed and produced nothing, so its findings are missing."
+            ),
         )
         for failure in report.failures
-    )
-    rows.extend(
-        _integrity_row(
-            ERROR_LEVEL,
+    ]
+    caveats = [
+        _gap_row(
             hostname,
             path=record.label,
             value=record.caveat,
             description=record.caveat_detail,
         )
         for record in report.inventory
-        if record.caveat and record.status in _READ_STATUSES
-    )
-    return rows
+        if record.caveat
+        and record.status in {SourceStatus.OPENED, SourceStatus.REPAIRED}
+    ]
+    return [*lost_sources, *failures, *caveats]
 
 
 def report_rows(report: ScanReport) -> list[dict[str, Any]]:
     """Return one table of a report: the scan's gaps first, then its findings."""
     return [
-        *integrity_rows(report),
+        *gap_rows(report),
         *(finding_row(finding) for finding in report.findings),
     ]
-
-
-# NOT_FOUND is claimed only when resolution ran and came back empty handed,
-# never when the target was left unresolved.
-def flags(finding: Finding) -> str:
-    """Return the finding's boolean flags as a comma-separated string."""
-    names = [
-        name
-        for name, is_set in (
-            ("LOLBin", finding.is_lolbin),
-            ("Builtin", finding.is_builtin),
-            ("OS_DIR", finding.is_in_os_directory),
-            ("NOT_FOUND", finding.exists is False),
-        )
-        if is_set
-    ]
-    return ", ".join(names)

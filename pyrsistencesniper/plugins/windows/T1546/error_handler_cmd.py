@@ -19,8 +19,8 @@ class ErrorHandlerCmd(WindowsPlugin):
         mitre_id="T1546",
         description=(
             "Windows Setup runs %WINDIR%\\Setup\\Scripts\\ErrorHandler.cmd with local "
-            "system permission when it encounters a fatal error. The file does not "
-            "exist by default."
+            "system permission when it encounters a fatal error. Windows ships "
+            "without this file."
         ),
         references=(
             "https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/"
@@ -29,7 +29,7 @@ class ErrorHandlerCmd(WindowsPlugin):
     )
 
     def run(self) -> list[Finding]:
-        """Report ErrorHandler.cmd, which Windows does not ship."""
+        """Report the script as one SYSTEM row when the image holds it as a file."""
         if not self.filesystem.exists(_ERROR_HANDLER_SCRIPT):
             return []
         return self._file_findings([_ERROR_HANDLER_SCRIPT], AccessLevel.SYSTEM)

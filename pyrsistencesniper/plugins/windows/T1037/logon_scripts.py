@@ -18,8 +18,7 @@ class LogonScripts(WindowsPlugin):
         mitre_id="T1037.001",
         description=(
             "UserInitMprLogonScript in a user's Environment key runs a "
-            "script at logon, before the desktop loads, in that user's own "
-            "context."
+            "script at each logon of that user, in that user's own context."
         ),
         targets=(
             RegistryTarget(

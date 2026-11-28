@@ -1,20 +1,19 @@
-"""Tests for linux/resolver.py and linux/timeline.py: enrichment of Linux findings."""
+"""Tests for linux/resolver.py: file facts and classification of Linux findings."""
 
 from __future__ import annotations
 
+import hashlib
+import time
 from pathlib import Path
 
 import pytest
-from pyrsistencesniper.core.models import ChangeEvidence, FileWriteTime, Finding
-from pyrsistencesniper.core.timeline import timestamp
+from pyrsistencesniper.core.models import Finding
 from pyrsistencesniper.linux.resolver import LinuxResolver
-from pyrsistencesniper.linux.timeline import LinuxEvidence
 from pyrsistencesniper.posix.filesystem import PosixImage
 
 from ..posix.conftest import body_line, make_bodyfile, make_tree
 
-_LOLBIN = "Runs through a program on the GTFOBins list"
-_OUTSIDE_OS = "File runs from outside the system directories"
+_READ_TIME_LIMIT_SECONDS = 10.0
 
 
 def _full_image(tmp_path: Path, files: dict[str, str]) -> PosixImage:
@@ -31,7 +30,7 @@ def test_program_in_a_system_directory_is_hashed_and_classified(
     resolved = LinuxResolver(image).resolve(Finding(value="/usr/sbin/cron -f"))
 
     assert resolved.exists is True
-    assert len(resolved.sha256) == 64
+    assert resolved.sha256 == hashlib.sha256(b"elf").hexdigest()
     assert resolved.is_in_os_directory is True
     assert resolved.triage_notes == ""
     assert resolved.launcher == ""
@@ -46,14 +45,18 @@ def test_script_run_through_a_shell_names_both(tmp_path: Path) -> None:
     assert resolved.launcher == "/bin/sh"
     assert resolved.exists is True
     assert resolved.is_in_os_directory is False
-    assert resolved.triage_notes == f"{_LOLBIN}; {_OUTSIDE_OS}"
+    assert resolved.triage_notes == (
+        "Runs through a program on the GTFOBins list; "
+        "File runs from outside the system directories"
+    )
 
 
 def test_hidden_file_in_a_temporary_directory_is_noted(tmp_path: Path) -> None:
-    """Both facts a responder would otherwise derive by hand are stated."""
-    image = _full_image(tmp_path, {"tmp/.cache/update": "x"})
+    """A hidden file in /tmp gets both the temporary-directory and hidden-path notes."""
+    hidden_file = "tmp/.cache/update"
+    image = _full_image(tmp_path, {hidden_file: "x"})
 
-    resolved = LinuxResolver(image).resolve(Finding(value="/tmp/.cache/update"))  # noqa: S108
+    resolved = LinuxResolver(image).resolve(Finding(value=f"/{hidden_file}"))
 
     assert resolved.triage_notes == (
         "File runs from a world-writable temporary directory; "
@@ -69,10 +72,33 @@ def test_missing_program_is_reported_only_where_absence_is_known(
     triage = PosixImage(make_tree(tmp_path / "triage", {"etc/crontab": ""}))
     finding = Finding(value="/usr/local/bin/gone")
 
-    assert LinuxResolver(whole).resolve(finding).exists is False
-    assert "not found" in LinuxResolver(whole).resolve(finding).triage_notes
-    assert LinuxResolver(triage).resolve(finding).exists is None
-    assert LinuxResolver(triage).resolve(finding).triage_notes == ""
+    from_whole = LinuxResolver(whole).resolve(finding)
+    from_triage = LinuxResolver(triage).resolve(finding)
+
+    assert (from_whole.exists, from_whole.triage_notes) == (
+        False,
+        "Referenced file was not found at the resolved path",
+    )
+    assert (from_triage.exists, from_triage.triage_notes) == (None, "")
+
+
+def test_each_target_file_is_inspected_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two findings that run one program have its file hashed a single time."""
+    image = _full_image(tmp_path, {"usr/sbin/cron": "elf"})
+    hashed: list[str] = []
+    sha256 = image.sha256
+    monkeypatch.setattr(
+        image, "sha256", lambda path: hashed.append(path) or sha256(path)
+    )
+    resolver = LinuxResolver(image)
+
+    first = resolver.resolve(Finding(value="/usr/sbin/cron -f"))
+    second = resolver.resolve(Finding(value="/usr/sbin/cron -n"))
+
+    assert hashed == ["/usr/sbin/cron"]
+    assert first.sha256 == second.sha256 != ""
 
 
 def test_bare_command_is_found_on_the_search_path(tmp_path: Path) -> None:
@@ -86,13 +112,56 @@ def test_bare_command_is_found_on_the_search_path(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("cd / && run-parts --report /etc/cron.hourly", id="shell_builtin"),
+        pytest.param("./run.sh --now", id="relative_path"),
+    ],
+)
+def test_target_of_unknown_location_leaves_the_os_directory_cell_empty(
+    tmp_path: Path, value: str
+) -> None:
+    """A bare name off the search path, or a relative path, has no directory answer."""
+    resolved = LinuxResolver(_full_image(tmp_path, {})).resolve(Finding(value=value))
+
+    assert (resolved.exists, resolved.is_in_os_directory, resolved.triage_notes) == (
+        None,
+        None,
+        "",
+    )
+
+
+def test_long_run_of_version_digits_is_read_within_the_time_limit(
+    tmp_path: Path,
+) -> None:
+    """A program name of fifty thousand digits and a letter is matched in time."""
+    resolver = LinuxResolver(_full_image(tmp_path, {}))
+    finding = Finding(value="", command="", resolve_target="7" * 50_000 + "x")
+
+    started = time.perf_counter()
+    resolved = resolver.resolve(finding)
+
+    assert time.perf_counter() - started < _READ_TIME_LIMIT_SECONDS
+    assert resolved.is_lolbin is False
+
+
+@pytest.mark.parametrize(
     ("value", "expected"),
     [
         pytest.param("/usr/bin/curl -s http://192.0.2.1/", True, id="listed_program"),
         pytest.param("bash -c '/opt/app/run'", True, id="listed_launcher"),
         pytest.param("/usr/bin/python3 /opt/job.py", True, id="versioned_interpreter"),
+        pytest.param("/usr/bin//curl -s", True, id="doubled_slash"),
+        pytest.param("/usr/./bin/curl -s", True, id="dot_component"),
+        pytest.param("//usr/bin/curl -s", True, id="leading_doubled_slash"),
+        pytest.param("/usr/sbin/../bin/curl -s", True, id="parent_component"),
+        pytest.param("/opt/../usr/bin/curl -s", True, id="parent_of_another_tree"),
+        pytest.param("/usr/bin/../curl -s", False, id="parent_out_of_the_path"),
+        pytest.param("/bin//sh /opt/app/run", True, id="launcher_with_doubled_slash"),
         pytest.param("/usr/sbin/cron -f", False, id="ordinary_program"),
         pytest.param("/etc/cron.daily/curl", False, id="script_named_like_a_binary"),
+        pytest.param("/curl -s", False, id="program_in_the_root_directory"),
+        pytest.param("usr/bin/curl -s", False, id="relative_path"),
     ],
 )
 def test_lolbin_is_set_from_the_program_and_its_launcher(
@@ -102,7 +171,26 @@ def test_lolbin_is_set_from_the_program_and_its_launcher(
     resolved = LinuxResolver(_full_image(tmp_path, {})).resolve(Finding(value=value))
 
     assert resolved.is_lolbin is expected
-    assert (_LOLBIN in resolved.triage_notes) is expected
+    assert ("GTFOBins" in resolved.triage_notes) is expected
+
+
+def test_parent_part_after_a_linked_directory_leaves_the_link_target(
+    tmp_path: Path,
+) -> None:
+    """A '..' after a linked directory climbs out of the link's target directory."""
+    bodyfile = make_bodyfile(
+        tmp_path,
+        [
+            body_line("/bin/sh"),
+            body_line("/usr/sbin", "lrwxrwxrwx", target="/opt/tools/sbin"),
+            body_line("/opt/tools/bin/curl"),
+        ],
+    )
+    image = PosixImage(make_tree(tmp_path / "image", {"bin/sh": "elf"}), bodyfile)
+
+    finding = Finding(value="/usr/sbin/../bin/curl -s")
+
+    assert LinuxResolver(image).resolve(finding).is_lolbin is False
 
 
 def test_lolbin_column_stays_empty_before_a_list_is_downloaded(
@@ -114,7 +202,7 @@ def test_lolbin_column_stays_empty_before_a_list_is_downloaded(
     resolved = LinuxResolver(_full_image(tmp_path, {})).resolve(finding)
 
     assert resolved.is_lolbin is None
-    assert _LOLBIN not in resolved.triage_notes
+    assert "GTFOBins" not in resolved.triage_notes
 
 
 def test_entry_that_runs_nothing_gets_no_lolbin_answer(tmp_path: Path) -> None:
@@ -132,7 +220,7 @@ def test_resolve_target_overrides_the_value(tmp_path: Path) -> None:
     assert LinuxResolver(image).resolve(finding).exists is True
 
 
-def test_value_that_is_no_command_is_not_looked_up_as_a_program(
+def test_value_of_a_finding_that_runs_nothing_gets_no_file_facts(
     tmp_path: Path,
 ) -> None:
     """A finding that says nothing is executed gets no file facts and no notes."""
@@ -149,7 +237,9 @@ def test_value_that_is_no_command_is_not_looked_up_as_a_program(
     assert (resolved.launcher, resolved.triage_notes) == ("", "")
 
 
-def test_named_command_is_parsed_in_place_of_the_value(tmp_path: Path) -> None:
+def test_command_a_check_names_is_split_into_program_and_launcher(
+    tmp_path: Path,
+) -> None:
     """A command a check names is split into the program it runs and its launcher."""
     image = _full_image(tmp_path, {"opt/backup.sh": "#!/bin/sh\n"})
     finding = Finding(
@@ -160,49 +250,7 @@ def test_named_command_is_parsed_in_place_of_the_value(tmp_path: Path) -> None:
 
     assert resolved.exists is True
     assert resolved.launcher == "/bin/sh"
-    assert resolved.triage_notes == f"{_LOLBIN}; {_OUTSIDE_OS}"
-
-
-def test_finding_is_dated_from_the_bodyfile(tmp_path: Path) -> None:
-    """The recorded content time of the artifact becomes the last change."""
-    bodyfile = make_bodyfile(
-        tmp_path,
-        [body_line("/etc/cron.d/job", modified=1_750_000_000, born=1_750_000_000)],
+    assert resolved.triage_notes == (
+        "Runs through a program on the GTFOBins list; "
+        "File runs from outside the system directories"
     )
-    evidence = LinuxEvidence(PosixImage(tmp_path / "i", bodyfile))
-    finding = Finding(
-        path="/etc/cron.d/job", time_evidence=(FileWriteTime(path="/etc/cron.d/job"),)
-    )
-
-    dated = timestamp(finding, evidence)
-
-    assert dated.change_evidence is ChangeEvidence.RESOLVED
-    assert dated.last_change == "2025-06-15 15:06:40"
-    assert dated.change_source == "bodyfile"
-
-
-def test_content_time_before_creation_carries_a_backdating_hint(
-    tmp_path: Path,
-) -> None:
-    """A file cannot be written before it exists, so that gap is called out."""
-    bodyfile = make_bodyfile(
-        tmp_path,
-        [body_line("/etc/cron.d/job", modified=1_640_995_200, born=1_750_000_000)],
-    )
-    evidence = LinuxEvidence(PosixImage(tmp_path / "i", bodyfile))
-
-    dated = timestamp(Finding(path="/etc/cron.d/job"), evidence)
-
-    assert dated.last_change == "2022-01-01 00:00:00"
-    assert any("backdating hint" in line for line in dated.change_candidates)
-
-
-def test_without_a_bodyfile_nothing_is_dated(tmp_path: Path) -> None:
-    """Without a bodyfile a finding stays undated. The copy's own time is not used."""
-    make_tree(tmp_path / "i", {"etc/cron.d/job": "x"})
-    evidence = LinuxEvidence(PosixImage(tmp_path / "i"))
-
-    dated = timestamp(Finding(path="/etc/cron.d/job"), evidence)
-
-    assert dated.last_change == ""
-    assert dated.change_evidence is ChangeEvidence.NO_ARTIFACT

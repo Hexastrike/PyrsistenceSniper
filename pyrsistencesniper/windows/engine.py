@@ -17,17 +17,11 @@ from pyrsistencesniper.windows.registry import (
     registry_value_strings,
 )
 
-_WOW64_KEY = "Wow6432Node"
-_REDIRECTED_HIVE = "SOFTWARE"
-_MACHINE_CLASSES_ROOT = "Classes"
-_USER_CLASSES_ROOT = "Software\\Classes"
-_CONTROL_SET_PLACEHOLDER = "{controlset}"
 _ALL_VALUES = "*"
-_DEFAULT_VALUE = "(Default)"
 
 
 class HiveScope(enum.Enum):
-    """Specifies whether a registry target uses HKLM, HKU, or both."""
+    """The hives a target is read from: the machine's, every user's, or both."""
 
     HKLM = "HKLM"
     HKU = "HKU"
@@ -36,7 +30,7 @@ class HiveScope(enum.Enum):
 
 @dataclass(frozen=True, slots=True)
 class RegistryTarget:
-    """Describes a single registry path and value selector to scan."""
+    """A registry key a check reads, the values it selects and the hives it covers."""
 
     # A machine path starts with its hive name; {controlset} names the active set
     path: str
@@ -54,7 +48,7 @@ class RegistryTarget:
 
 
 class RegistryHit(NamedTuple):
-    """One value a target matched: where it is, what it holds, who can set it."""
+    """One string a target selects: where it is reported, the text, who can set it."""
 
     path: str
     value: str
@@ -63,131 +57,134 @@ class RegistryHit(NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class _KeyView:
-    """One key to read from one hive, and the path it is reported under."""
+    """One key to read from one hive, the path it is reported under, who can set it."""
 
     hive: HiveProtocol
     key_path: str
     canonical_path: str
+    access: AccessLevel
 
 
 def read_targets(
     targets: Iterable[RegistryTarget], context: WindowsContext
 ) -> Iterator[RegistryHit]:
-    """Yield every value the targets select, from each hive they cover."""
+    """Yield a hit for every string the targets select, from each hive they cover."""
     for target in targets:
-        for view in (*_machine_views(target, context), *_user_views(target, context)):
+        for view in _views(target, context):
             node = context.registry.open_key(view.hive, view.key_path)
             if node is None:
                 continue
-            access = (
-                AccessLevel.SYSTEM
-                if view.canonical_path.startswith("HKLM")
-                else AccessLevel.USER
-            )
-            for path, value in _entries(target, node, view.canonical_path):
-                yield RegistryHit(path, value, access)
+            for path, text in _entries(target, node, view.canonical_path):
+                yield RegistryHit(path, text, view.access)
 
 
-def _machine_views(target: RegistryTarget, context: WindowsContext) -> list[_KeyView]:
-    """Return the machine-hive views of a target, native view first."""
-    if target.scope is HiveScope.HKU:
-        return []
-    hive_name, _, key_path = target.path.strip("\\").partition("\\")
+def _views(target: RegistryTarget, context: WindowsContext) -> Iterator[_KeyView]:
+    """Yield the keys a target covers: the machine's first, then each user's."""
+    if target.scope is not HiveScope.HKU:
+        yield from _machine_views(target, context)
+    if target.scope is not HiveScope.HKLM:
+        yield from _user_views(target, context)
+
+
+def _machine_views(
+    target: RegistryTarget, context: WindowsContext
+) -> Iterator[_KeyView]:
+    """Yield the native view of a machine key, then its 32-bit view when asked for."""
+    hive_name, _, key_path = target.path.partition("\\")
     hive = context.machine_hive(hive_name)
     if hive is None:
-        return []
-    key_path = key_path.replace(_CONTROL_SET_PLACEHOLDER, context.active_controlset)
-    key_paths = [key_path]
-    if target.include_wow64 and hive_name.upper() == _REDIRECTED_HIVE:
-        key_paths.append(
-            _insert_after_prefix(key_path, _MACHINE_CLASSES_ROOT, _WOW64_KEY)
-            or registry_key_join(_WOW64_KEY, key_path)
-        )
-    return [
-        _KeyView(hive, view_path, registry_key_join(f"HKLM\\{hive_name}", view_path))
-        for view_path in key_paths
-    ]
-
-
-# A path below Software\Classes is read from UsrClass.dat, where a user's
-# classes live. In NTUSER.DAT that key is a link to it.
-def _user_views(target: RegistryTarget, context: WindowsContext) -> Iterator[_KeyView]:
-    """Yield the per-user views of a target, native view first."""
-    if target.scope is HiveScope.HKLM:
         return
-    key_paths = [target.path]
-    if target.include_wow64:
-        redirected = _insert_after_prefix(target.path, _USER_CLASSES_ROOT, _WOW64_KEY)
-        if redirected is not None:
-            key_paths.append(redirected)
-    for user_profile in context.user_profiles:
-        for view_path in key_paths:
-            classes_path = _after_prefix(view_path, _USER_CLASSES_ROOT)
-            hive_file = (
-                user_profile.ntuser_path
-                if classes_path is None
-                else user_profile.usrclass_path
+    if "{controlset}" in key_path:
+        key_path = key_path.replace("{controlset}", context.active_controlset)
+    key_paths = [key_path]
+    if target.include_wow64 and hive_name.upper() == "SOFTWARE":
+        key_paths.append(_wow64_machine_key(key_path))
+    for view_path in key_paths:
+        yield _KeyView(
+            hive,
+            view_path,
+            registry_key_join("HKLM", hive_name, view_path),
+            AccessLevel.SYSTEM,
+        )
+
+
+def _wow64_machine_key(key_path: str) -> str:
+    """Return the key WOW64 redirects a 32-bit program's SOFTWARE key to."""
+    below_classes = _split_below(key_path, "Classes")
+    if below_classes is None:
+        return registry_key_join("Wow6432Node", key_path)
+    classes_key, class_path = below_classes
+    return registry_key_join(classes_key, "Wow6432Node", class_path)
+
+
+def _user_views(target: RegistryTarget, context: WindowsContext) -> Iterator[_KeyView]:
+    """Yield each user's views of a target, reading class paths from UsrClass.dat."""
+    below_classes = _split_below(target.path, r"Software\Classes")
+    if below_classes is None:
+        user_hives = context.iter_user_hives()
+        key_paths = [(target.path, target.path)]
+    else:
+        classes_key, class_path = below_classes
+        user_hives = context.iter_usrclass_hives()
+        key_paths = [(class_path, target.path)]
+        if target.include_wow64:
+            wow64_path = registry_key_join("Wow6432Node", class_path)
+            key_paths.append((wow64_path, registry_key_join(classes_key, wow64_path)))
+    for user_profile, hive in user_hives:
+        for key_path, user_path in key_paths:
+            yield _KeyView(
+                hive,
+                key_path,
+                registry_key_join("HKU", user_profile.username, user_path),
+                AccessLevel.USER,
             )
-            hive = None if hive_file is None else context.registry.open_hive(hive_file)
-            if hive is not None:
-                yield _KeyView(
-                    hive,
-                    view_path if classes_path is None else classes_path,
-                    registry_key_join(f"HKU\\{user_profile.username}", view_path),
-                )
 
 
-def _insert_after_prefix(key_path: str, prefix: str, inserted: str) -> str | None:
-    """Insert a key name after a leading prefix, keeping the caller's own spelling."""
-    remainder = _after_prefix(key_path, prefix)
-    if remainder is None:
-        return None
-    stripped = key_path.strip("\\")
-    return registry_key_join(stripped[: len(prefix)], inserted, remainder)
-
-
-def _after_prefix(key_path: str, prefix: str) -> str | None:
-    """Return what follows a leading key prefix, or None when it is not present."""
-    stripped = key_path.strip("\\")
-    lowered = stripped.lower()
-    prefix_lowered = prefix.lower()
-    if lowered == prefix_lowered:
-        return ""
-    if lowered.startswith(prefix_lowered + "\\"):
-        return stripped[len(prefix) + 1 :]
+def _split_below(key_path: str, ancestor: str) -> tuple[str, str] | None:
+    """Split a path into the ancestor key it starts with, as spelled, and the rest."""
+    lowered = key_path.lower()
+    ancestor_lowered = ancestor.lower()
+    if lowered == ancestor_lowered:
+        return key_path, ""
+    if lowered.startswith(f"{ancestor_lowered}\\"):
+        return key_path[: len(ancestor)], key_path[len(ancestor) + 1 :]
     return None
 
 
 def _entries(
     target: RegistryTarget, node: RegistryNode, canonical_path: str
 ) -> Iterator[tuple[str, str]]:
-    """Yield the reported path and text of every value a target selects in a key."""
+    """Yield the reported path and text of each string a target selects from a key."""
     if target.sections:
         yield from commands_below(node, canonical_path)
         return
-    if not target.recurse:
-        for name, raw_value in _selected(node, target.values):
-            is_default = not name or name == _DEFAULT_VALUE
-            path = canonical_path if is_default else f"{canonical_path}\\{name}"
-            yield from _reported(target, path, name, raw_value)
+    if target.recurse:
+        for child_name, child in node.children():
+            yield from _key_entries(target, child, f"{canonical_path}\\{child_name}")
         return
-    for child_name, child in node.children():
-        for name, raw_value in _selected(child, target.values):
-            path = f"{canonical_path}\\{child_name}\\{name or _DEFAULT_VALUE}"
-            yield from _reported(target, path, name, raw_value)
+    yield from _key_entries(target, node, canonical_path)
+
+
+def _key_entries(
+    target: RegistryTarget, node: RegistryNode, key_path: str
+) -> Iterator[tuple[str, str]]:
+    """Yield what the selected values of one key report, a default under the key."""
+    for name, raw_value in _selected(node, target.values):
+        path = registry_key_join(key_path, name)
+        yield from _reported(target, path, name, raw_value)
 
 
 def _selected(
     node: RegistryNode, values: str | tuple[str, ...]
 ) -> Iterator[tuple[str, object]]:
-    """Yield the name and data of the values a selector names in one key."""
+    """Yield the name and data of the selected values, the unnamed one named ""."""
     if values == _ALL_VALUES:
         yield from node.values()
         return
     for name in (values,) if isinstance(values, str) else values:
         raw_value = node.get(name)
         if raw_value is not None:
-            yield name, raw_value
+            yield ("" if name == "(Default)" else name), raw_value
 
 
 def _reported(
@@ -195,7 +192,7 @@ def _reported(
 ) -> Iterator[tuple[str, str]]:
     """Yield what one value contributes: its name, or each string of its data."""
     if target.report_names:
-        if name and name != _DEFAULT_VALUE:
+        if name:
             yield path, name
         return
     for text in registry_value_strings(raw_value):

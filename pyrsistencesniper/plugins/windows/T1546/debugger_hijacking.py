@@ -1,24 +1,29 @@
-"""Debuggers and helper modules Windows starts on a crash: AeDebug, WER and .NET."""
+"""Debuggers and helper modules started on a crash or hang: AeDebug, WER and .NET."""
 
 from __future__ import annotations
 
-from pyrsistencesniper.core.models import CheckDefinition
+from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
+from pyrsistencesniper.windows.registry import HiveProtocol, registry_key_join
+
+_HELPER_MODULE_LIST = (
+    r"Microsoft\Windows\Windows Error Reporting\RuntimeExceptionHelperModules"
+)
 
 
 @register_plugin
 class AeDebug(WindowsPlugin):
-    """Reports the just-in-time debugger AeDebug registers, in both registry views."""
+    """Reports the debugger AeDebug names for crashing programs, in both views."""
 
     definition = CheckDefinition(
         id="ae_debug",
         technique="AeDebug Debugger Hijack",
         mitre_id="T1546.012",
         description=(
-            "The AeDebug Debugger value names the just-in-time debugger launched when "
-            "a user-mode application crashes."
+            "The AeDebug Debugger value names the debugger launched when a user-mode "
+            "application crashes."
         ),
         targets=(
             RegistryTarget(
@@ -33,20 +38,20 @@ class AeDebug(WindowsPlugin):
 
 @register_plugin
 class AeDebugProtected(WindowsPlugin):
-    """Reports the debugger AeDebugProtected registers for protected processes."""
+    """Reports the debugger AeDebugProtected names for crashing protected processes."""
 
     definition = CheckDefinition(
         id="ae_debug_protected",
         technique="AeDebug Protected Process Debugger",
         mitre_id="T1546.012",
         description=(
-            "The AeDebugProtected Debugger value names the debugger launched when a "
-            "protected process crashes."
+            "The AeDebugProtected ProtectedDebugger value names the debugger launched "
+            "when a protected process crashes."
         ),
         targets=(
             RegistryTarget(
                 path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebugProtected",
-                values="Debugger",
+                values="ProtectedDebugger",
                 scope=HiveScope.HKLM,
                 include_wow64=True,
             ),
@@ -79,19 +84,20 @@ class WerDebugger(WindowsPlugin):
 
 @register_plugin
 class WerReflectDebugger(WindowsPlugin):
-    """Reports the ReflectDebugger value of the Windows Error Reporting key."""
+    """Reports the ReflectDebugger value of the WER Hangs key, in both views."""
 
     definition = CheckDefinition(
         id="wer_reflect_debugger",
         technique="WER ReflectDebugger Hijack",
         mitre_id="T1546",
         description=(
-            "The WER ReflectDebugger value names a program WER launches for "
-            "reflection-based crash analysis."
+            "The ReflectDebugger value of the WER Hangs key names a program that "
+            "WerFault.exe -pr launches with WerFault's process ID appended. Build "
+            "17763 reads the value; build 26100 ignores it."
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows\Windows Error Reporting",
+                path=r"SOFTWARE\Microsoft\Windows\Windows Error Reporting\Hangs",
                 values="ReflectDebugger",
                 scope=HiveScope.HKLM,
                 include_wow64=True,
@@ -102,7 +108,7 @@ class WerReflectDebugger(WindowsPlugin):
 
 @register_plugin
 class WerHangs(WindowsPlugin):
-    """Reports the Debugger value of the Windows Error Reporting Hangs key."""
+    """Reports the Hangs Debugger, which WerFault reads from the 64-bit view alone."""
 
     definition = CheckDefinition(
         id="wer_hangs",
@@ -117,7 +123,6 @@ class WerHangs(WindowsPlugin):
                 path=r"SOFTWARE\Microsoft\Windows\Windows Error Reporting\Hangs",
                 values="Debugger",
                 scope=HiveScope.HKLM,
-                include_wow64=True,
             ),
         ),
     )
@@ -125,29 +130,56 @@ class WerHangs(WindowsPlugin):
 
 @register_plugin
 class WerRuntimeException(WindowsPlugin):
-    """Reports each DLL path registered as a WER runtime exception helper module."""
+    """Reports each DLL a machine or user helper module list names by a DWORD value."""
 
     definition = CheckDefinition(
         id="wer_runtime_exception",
         technique="WER Runtime Exception Modules",
         mitre_id="T1546",
         description=(
-            "RuntimeExceptionHelperModules lists DLLs WER loads when it handles an "
-            "unhandled exception."
-        ),
-        # The value name is the DLL path; the data is a flag that names nothing.
-        targets=(
-            RegistryTarget(
-                path=(
-                    r"SOFTWARE\Microsoft\Windows\Windows Error Reporting"
-                    r"\RuntimeExceptionHelperModules"
-                ),
-                scope=HiveScope.HKLM,
-                include_wow64=True,
-                report_names=True,
-            ),
+            "RuntimeExceptionHelperModules lists the DLLs WerFault.exe loads when a "
+            "program that registered one of them crashes. Build 26100 also reads "
+            "each user's list; build 17763 reads only the machine's lists."
         ),
     )
+
+    def run(self) -> list[Finding]:
+        """Report the helper modules of both machine views, then of each user."""
+        findings: list[Finding] = []
+        software = self.context.machine_hive("SOFTWARE")
+        if software is not None:
+            for key_path in (
+                _HELPER_MODULE_LIST,
+                rf"Wow6432Node\{_HELPER_MODULE_LIST}",
+            ):
+                report_path = registry_key_join("HKLM", "SOFTWARE", key_path)
+                findings.extend(
+                    self._module_findings(
+                        software, key_path, report_path, AccessLevel.SYSTEM
+                    )
+                )
+        user_list = rf"SOFTWARE\{_HELPER_MODULE_LIST}"
+        for user_profile, ntuser in self.context.iter_user_hives():
+            report_path = registry_key_join("HKU", user_profile.username, user_list)
+            findings.extend(
+                self._module_findings(ntuser, user_list, report_path, AccessLevel.USER)
+            )
+        return findings
+
+    def _module_findings(
+        self, hive: HiveProtocol, key_path: str, report_path: str, access: AccessLevel
+    ) -> list[Finding]:
+        """Report each named value of one list whose data WerFault reads as a DWORD."""
+        modules = self.registry.open_key(hive, key_path)
+        if modules is None:
+            return []
+        return [
+            self.make_finding(
+                path=rf"{report_path}\{module}", value=module, access=access
+            )
+            for module, registration in modules.values()
+            if module and isinstance(registration, int)
+        ]
 
 
 @register_plugin

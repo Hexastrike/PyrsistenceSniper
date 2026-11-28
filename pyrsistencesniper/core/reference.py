@@ -13,16 +13,15 @@ import platformdirs
 logger = logging.getLogger(__name__)
 
 _CACHE_DIR = Path(platformdirs.user_cache_dir("pyrsistencesniper"))
-
-_TIMEOUT_S = 30.0
-
+_TIMEOUT_SECONDS = 30.0
 _MAX_PAYLOAD_BYTES = 16 << 20
 
 
 def fetch_json(url: str) -> object:
-    """Download a JSON document, refusing one past the payload bound."""
-    # Every caller passes a constant https address.
-    with urllib.request.urlopen(url, timeout=_TIMEOUT_S) as response:  # noqa: S310
+    """Fetch the JSON at a fixed https address, refusing a body past the size bound."""
+    with urllib.request.urlopen(  # noqa: S310
+        url, timeout=_TIMEOUT_SECONDS
+    ) as response:
         body = response.read(_MAX_PAYLOAD_BYTES + 1)
     if len(body) > _MAX_PAYLOAD_BYTES:
         raise ValueError(f"Download of {url} exceeds {_MAX_PAYLOAD_BYTES} bytes")
@@ -43,10 +42,10 @@ def load_names(file_name: str) -> frozenset[str] | None:
     if not cache_file.is_file():
         return None
     try:
-        data = json.loads(cache_file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         logger.debug("Cache file unreadable, ignoring", exc_info=True)
         return None
-    if not isinstance(data, list) or not all(isinstance(name, str) for name in data):
-        return None
-    return frozenset(name for name in data if name)
+    if isinstance(cached, list) and all(isinstance(name, str) for name in cached):
+        return frozenset(name for name in cached if name)
+    return None

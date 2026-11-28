@@ -1,4 +1,4 @@
-"""Detection pipeline: discover, execute, resolve, classify, and enrich findings."""
+"""The scan pipeline that runs the checks and resolves, grades and dates findings."""
 
 from __future__ import annotations
 
@@ -7,28 +7,27 @@ import logging
 from collections.abc import Callable
 
 from pyrsistencesniper.core import ledger
-from pyrsistencesniper.core.models import Finding, Severity
+from pyrsistencesniper.core.models import AccessLevel, Finding, Severity
 from pyrsistencesniper.core.platform import ScanContext
 from pyrsistencesniper.core.profile import DetectionProfile
-from pyrsistencesniper.plugins import (
-    PLUGIN_REGISTRY,
-    discover_plugins,
-)
+from pyrsistencesniper.plugins import PLUGIN_REGISTRY, discover_plugins
 from pyrsistencesniper.plugins.base import PersistencePlugin
 
 logger = logging.getLogger(__name__)
 
-# Called with the stage name, the item being worked on and the item count.
 ProgressCallback = Callable[[str, int, int], None]
 
 
-def _technique_matches(plugin_cls: type[PersistencePlugin], tokens: set[str]) -> bool:
-    """Match a check id or MITRE id; a bare T1547 also selects its sub-techniques."""
+def _matches_filter(
+    plugin_cls: type[PersistencePlugin], technique_filter: tuple[str, ...]
+) -> bool:
+    """Report whether a filter token is the check id, the MITRE id or its technique."""
     definition = plugin_cls.definition
-    if definition.id in tokens or definition.mitre_id in tokens:
-        return True
-    parent_technique = definition.mitre_id.split(".", 1)[0]
-    return parent_technique in tokens
+    technique = definition.mitre_id.partition(".")[0]
+    return any(
+        token in (definition.id, definition.mitre_id, technique)
+        for token in technique_filter
+    )
 
 
 def _select_plugins(
@@ -36,16 +35,14 @@ def _select_plugins(
     profile: DetectionProfile,
     technique_filter: tuple[str, ...],
 ) -> list[type[PersistencePlugin]]:
-    """Discover plugins and filter by platform, profile and technique selection."""
+    """Import the platform's checks and return the enabled ones the filter selects."""
     discover_plugins(platform)
-    tokens = set(technique_filter)
-
     return [
         plugin_cls
         for plugin_cls in PLUGIN_REGISTRY.values()
         if plugin_cls.platform == platform
         and profile.policy_for(plugin_cls.definition.id).enabled
-        and (not tokens or _technique_matches(plugin_cls, tokens))
+        and (not technique_filter or _matches_filter(plugin_cls, technique_filter))
     ]
 
 
@@ -54,74 +51,50 @@ def _execute_plugins(
     context: ScanContext,
     progress: ProgressCallback | None,
 ) -> list[Finding]:
-    """Execute each plugin and collect raw findings, isolating failures."""
+    """Run the checks and collect their findings, recording each check that raises."""
     findings: list[Finding] = []
-    total = len(plugins)
-
-    for index, plugin_cls in enumerate(plugins):
+    for position, plugin_cls in enumerate(plugins, start=1):
         if progress is not None:
-            progress("Running checks", index + 1, total)
+            progress("Running checks", position, len(plugins))
         try:
-            plugin = plugin_cls(context=context)
-            findings.extend(plugin.run())
-        # RecursionError and MemoryError are caught with the rest on purpose: a
-        # file built to exhaust one check costs that check and the scan goes on.
+            findings.extend(plugin_cls(context).run())
         except Exception as exc:
-            logger.warning(
-                "Check %s failed and produced no findings: %s: %s",
-                plugin_cls.definition.id,
-                type(exc).__name__,
-                exc,
-            )
             logger.debug("Check error details:", exc_info=True)
             ledger.record_check_failure(plugin_cls.definition.id, exc)
-
     return findings
 
 
 def _deduplicate(findings: list[Finding], context: ScanContext) -> list[Finding]:
-    """Drop repeats within one check; the same value from two checks is signal."""
-    seen: set[tuple[str, str, str]] = set()
-    unique: list[Finding] = []
+    """Keep the first finding a check reports for each path, value and access."""
+    first_reported: dict[tuple[str, str, str, AccessLevel], Finding] = {}
     for finding in findings:
-        identity = (finding.check_id, context.path_key(finding.path), finding.value)
-        if identity in seen:
-            continue
-        seen.add(identity)
-        unique.append(finding)
-    return unique
+        identity = (
+            finding.check_id,
+            context.path_key(finding.path),
+            finding.value,
+            finding.access_gained,
+        )
+        first_reported.setdefault(identity, finding)
+    return list(first_reported.values())
 
 
-# A stage that fails on one finding keeps that finding as it was: losing the
-# detail a stage adds must never cost the report the finding itself.
 def _apply_stage(
     findings: list[Finding],
-    stage: str,
-    operation: Callable[[Finding], Finding],
+    label: str,
+    stage: Callable[[Finding], Finding],
     progress: ProgressCallback | None,
 ) -> list[Finding]:
-    """Run one per-finding stage, keeping a finding the stage could not process."""
-    total = len(findings)
+    """Apply a stage to each finding, keeping the original of a finding it fails on."""
     processed: list[Finding] = []
-    for index, finding in enumerate(findings):
+    for position, finding in enumerate(findings, start=1):
         if progress is not None:
-            progress(stage, index + 1, total)
+            progress(label, position, len(findings))
         try:
-            processed.append(operation(finding))
+            processed.append(stage(finding))
         except Exception as exc:
-            logger.warning(
-                "%s failed for a %s finding: %s: %s",
-                stage,
-                finding.check_id,
-                type(exc).__name__,
-                exc,
-            )
-            logger.debug("%s error details:", stage, exc_info=True)
-            ledger.record_artifact_failure(
-                finding.check_id,
-                finding.path,
-                f"{stage} failed: {ledger.describe_failure(exc)}",
-            )
+            full_reason = f"{label} failed: {type(exc).__name__}: {exc}"
+            ledger.record_artifact_failure(finding.check_id, finding.path, full_reason)
+            logger.debug("%s error details:", label, exc_info=True)
             processed.append(finding)
     return processed
 
@@ -145,22 +118,17 @@ def run_pipeline(
     timeline: bool = True,
     progress: ProgressCallback | None = None,
 ) -> list[Finding]:
-    """Run the full detection pipeline and return resolved, classified findings."""
+    """Run the selected checks and return the graded findings min_severity keeps."""
     plugins = _select_plugins(context.platform, profile, technique_filter)
-    if not plugins:
-        return []
-
-    raw = _execute_plugins(plugins, context, progress)
-    resolved = _apply_stage(
-        _deduplicate(raw, context), "Resolving findings", context.resolve, progress
-    )
+    findings = _deduplicate(_execute_plugins(plugins, context, progress), context)
+    resolved = _apply_stage(findings, "Resolving findings", context.resolve, progress)
     reported = [
         finding
         for finding in _classify(resolved, profile)
         if finding.severity.rank >= min_severity.rank
     ]
     if timeline:
-        reported = _apply_stage(
+        return _apply_stage(
             reported, "Resolving timestamps", context.timestamp, progress
         )
     return reported

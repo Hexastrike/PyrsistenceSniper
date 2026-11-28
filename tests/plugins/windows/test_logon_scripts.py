@@ -25,9 +25,13 @@ def test_logon_script_value_is_reported_for_its_user(tmp_path: Path) -> None:
     assert finding.path == r"HKU\alice\Environment\UserInitMprLogonScript"
     assert finding.value == "evil.bat"
     assert finding.access_gained is AccessLevel.USER
+    assert finding.description == (
+        "UserInitMprLogonScript in a user's Environment key runs a "
+        "script at each logon of that user, in that user's own context."
+    )
 
 
-def test_other_environment_values_are_not_reported(tmp_path: Path) -> None:
+def test_other_environment_values_yield_no_row(tmp_path: Path) -> None:
     """An ordinary environment variable in the same key yields no finding."""
     plugin = make_plugin(
         LogonScripts, tmp_path, user_profiles=make_user_profiles("alice")

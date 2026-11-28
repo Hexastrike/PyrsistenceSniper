@@ -1,4 +1,4 @@
-"""Command Processor AutoRun: the command every cmd.exe start runs first."""
+"""Command Processor AutoRun: the command cmd.exe runs first unless started with /D."""
 
 from __future__ import annotations
 
@@ -17,8 +17,9 @@ class CmdAutoRun(WindowsPlugin):
         technique="Command Processor AutoRun",
         mitre_id="T1546",
         description=(
-            "The Command Processor AutoRun value runs a command every time cmd.exe "
-            "starts, interactively or from a script."
+            "The Command Processor AutoRun value holds a command cmd.exe runs first "
+            "each time it starts without /D, interactively or from a script. A 32-bit "
+            "cmd.exe reads the machine key's Wow6432Node copy."
         ),
         targets=(
             RegistryTarget(

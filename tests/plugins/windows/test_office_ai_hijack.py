@@ -16,7 +16,7 @@ _AI_KEY = (
 
 
 def _scan(tmp_path: Path, values: dict[str, object]) -> list[Finding]:
-    """Run the check over a SOFTWARE hive whose AI key holds the given values."""
+    """Run the check for one user over hives that all hold the AI key's values."""
     plugin = make_plugin(
         OfficeAiHijack, tmp_path, user_profiles=make_user_profiles("alice")
     )
@@ -27,11 +27,13 @@ def _scan(tmp_path: Path, values: dict[str, object]) -> list[Finding]:
 def test_each_value_of_the_ai_key_is_reported_once_from_the_machine_hive(
     tmp_path: Path,
 ) -> None:
-    """Any value under the AI key is a load path, and the key is machine-only."""
-    (finding,) = _scan(tmp_path, {"SomeFeature": r"C:\ProgramData\ai.dll"})
+    """Each value of the AI key is reported once, from the machine hive alone."""
+    ai_dll = r"C:\ProgramData\ai.dll"
+
+    (finding,) = _scan(tmp_path, {"SomeFeature": ai_dll})
 
     assert finding.path == rf"HKLM\SOFTWARE\{_AI_KEY}\SomeFeature"
-    assert finding.value == r"C:\ProgramData\ai.dll"
+    assert finding.value == ai_dll
     assert finding.access_gained is AccessLevel.SYSTEM
 
 
@@ -42,6 +44,6 @@ def test_multi_string_value_yields_one_finding_per_dll(tmp_path: Path) -> None:
     assert [finding.value for finding in findings] == ["a.dll", "b.dll"]
 
 
-def test_blank_value_is_not_reported(tmp_path: Path) -> None:
+def test_blank_value_yields_no_finding(tmp_path: Path) -> None:
     """A value holding nothing names no DLL and yields no finding."""
     assert _scan(tmp_path, {"Empty": "", "Spaces": "   "}) == []

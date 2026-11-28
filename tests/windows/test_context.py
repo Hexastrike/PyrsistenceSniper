@@ -46,9 +46,7 @@ _PROFILE_LIST = r"Microsoft\Windows NT\CurrentVersion\ProfileList"
 _RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _CLSID = "{11111111-2222-3333-4444-555555555555}"
 _ALICE_SID = "S-1-5-21-7-8-9-1001"
-_SUPPORTED_HIVES = (
-    "AMCACHE.HVE, DEFAULT, NTUSER.DAT, SAM, SECURITY, SOFTWARE, SYSTEM, USRCLASS.DAT"
-)
+_SUPPORTED_HIVES = "DEFAULT, NTUSER.DAT, SAM, SOFTWARE, SYSTEM, USRCLASS.DAT"
 
 
 def _hive(root: Path, *parts: str) -> Path:
@@ -60,7 +58,7 @@ def _hive(root: Path, *parts: str) -> Path:
 
 
 def _not_collected(name: str, essential: bool) -> SourceRecord:
-    """Return the inventory record of a machine hive the image does not hold."""
+    """Return the inventory record of a machine hive missing from the image."""
     return SourceRecord(
         name=name,
         status=SourceStatus.NOT_COLLECTED,
@@ -70,7 +68,7 @@ def _not_collected(name: str, essential: bool) -> SourceRecord:
 
 
 def _described(root: ClassRoot) -> tuple[str, str, AccessLevel, str]:
-    """Return the fields of a class root that do not hold its hive handle."""
+    """Return the fields of a class root other than its hive handle."""
     return (root.key_path, root.canonical_path, root.access, root.username)
 
 
@@ -80,9 +78,7 @@ def _described(root: ClassRoot) -> tuple[str, str, AccessLevel, str]:
         "SOFTWARE",
         "system",
         "SAM",
-        "SECURITY",
         "DEFAULT",
-        "Amcache.hve",
         "NTUSER.DAT",
         "ntuser.dat",
         "UsrClass.dat",
@@ -102,21 +98,22 @@ def test_what_is_no_file_is_not_a_standalone_target(
     assert is_standalone_hive(tmp_path / target) is False
 
 
-@pytest.mark.parametrize("name", ["Security.evtx", "readme.txt", "SOFTWARE.LOG1"])
+@pytest.mark.parametrize(
+    "name", ["Security.evtx", "readme.txt", "SOFTWARE.LOG1", "SECURITY", "Amcache.hve"]
+)
 def test_file_that_is_no_hive_is_refused_by_name(tmp_path: Path, name: str) -> None:
     """Scanning another file would report an empty result, so it is an error."""
     target = _hive(tmp_path, name)
 
     with pytest.raises(UnsupportedArtifactError) as refusal:
-        is_standalone_hive(target)
+        build_context(target)
 
     assert str(refusal.value) == (
         f"'{name}' is not a supported registry hive. "
         f"Pass an image root directory or one of: {_SUPPORTED_HIVES}"
     )
+    assert is_standalone_hive(target) is False
     assert detects(target) is False
-    with pytest.raises(UnsupportedArtifactError):
-        build_context(target)
 
 
 def test_discover_hives_prefers_the_config_folder_over_the_image_root(
@@ -129,7 +126,7 @@ def test_discover_hives_prefers_the_config_folder_over_the_image_root(
     _hive(root, "SOFTWARE")
     sam = _hive(root, "SAM")
     _hive(root, "readme.txt")
-    (root / "SECURITY").mkdir()
+    (root / "DEFAULT").mkdir()
 
     assert discover_hives(WindowsImage(tmp_path)) == {
         "SAM": sam,
@@ -138,20 +135,14 @@ def test_discover_hives_prefers_the_config_folder_over_the_image_root(
     }
 
 
-def test_discover_hives_matches_names_without_regard_to_case(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_discover_hives_matches_names_without_regard_to_case(tmp_path: Path) -> None:
     """A collection stored in another case yields its hives on any host."""
-    monkeypatch.setattr(
-        "pyrsistencesniper.windows.filesystem.on_windows", lambda: False
-    )
     stored = _hive(tmp_path.resolve(), "WINDOWS", "system32", "CONFIG", "software")
 
     hives = discover_hives(WindowsImage(tmp_path))
 
-    assert {name: str(path) for name, path in hives.items()} == {
-        "SOFTWARE": str(stored)
-    }
+    assert list(hives) == ["SOFTWARE"]
+    assert hives["SOFTWARE"].samefile(stored)
 
 
 def test_discovery_does_not_follow_a_link_out_of_the_image(tmp_path: Path) -> None:
@@ -210,6 +201,91 @@ def test_image_without_a_users_folder_has_no_profiles(tmp_path: Path) -> None:
     assert discover_profiles(WindowsImage(tmp_path)) == []
 
 
+def test_profile_home_is_its_folder_under_users(tmp_path: Path) -> None:
+    """A profile's home is the image path Users\\<username>."""
+    assert UserProfile("alice", tmp_path / "Users" / "alice").home == r"Users\alice"
+
+
+@pytest.mark.parametrize(
+    ("profiles_directory", "value", "expected"),
+    [
+        pytest.param(
+            "Users",
+            r"%USERPROFILE%\Documents",
+            r"Users\alice\Documents",
+            id="user_profile",
+        ),
+        pytest.param(
+            r"Windows\ServiceProfiles",
+            r"%USERPROFILE%\Documents",
+            r"Windows\ServiceProfiles\alice\Documents",
+            id="service_profile",
+        ),
+        pytest.param(
+            r"Windows\ServiceProfiles",
+            r"C:\Users\alice\Documents",
+            r"C:\Users\alice\Documents",
+            id="written_path",
+        ),
+        pytest.param(
+            r"Windows\ServiceProfiles",
+            r"%SYSTEMROOT%\Temp",
+            r"Windows\Temp",
+            id="machine_variable",
+        ),
+    ],
+)
+def test_per_user_variables_expand_inside_the_profile_home(
+    tmp_path: Path, profiles_directory: str, value: str, expected: str
+) -> None:
+    """Per-user variables expand inside the home of the profile, wherever it lives."""
+    profile = UserProfile("alice", tmp_path, profiles_directory=profiles_directory)
+
+    assert profile.expand_variables(value) == expected
+
+
+def test_service_profiles_are_listed_after_the_users_with_their_hives(
+    tmp_path: Path,
+) -> None:
+    """LocalService and NetworkService under ServiceProfiles are profiles too."""
+    root = tmp_path.resolve()
+    service_profiles = root / "Windows" / "ServiceProfiles"
+    deep = ("AppData", "Local", "Microsoft", "Windows", "UsrClass.dat")
+    alice_ntuser = _hive(root, "Users", "alice", "NTUSER.DAT")
+    local_ntuser = _hive(service_profiles, "LocalService", "NTUSER.DAT")
+    local_usrclass = _hive(service_profiles, "LocalService", *deep)
+    network_ntuser = _hive(service_profiles, "NetworkService", "NTUSER.DAT")
+    _hive(service_profiles, "Other", "NTUSER.DAT")
+
+    profiles = discover_profiles(WindowsImage(tmp_path))
+
+    assert [
+        (profile.home, profile.ntuser_path, profile.usrclass_path)
+        for profile in profiles
+    ] == [
+        (r"Users\alice", alice_ntuser, None),
+        (r"Windows\ServiceProfiles\LocalService", local_ntuser, local_usrclass),
+        (r"Windows\ServiceProfiles\NetworkService", network_ntuser, None),
+    ]
+    assert profiles[1] == UserProfile(
+        "LocalService",
+        service_profiles / "LocalService",
+        local_ntuser,
+        local_usrclass,
+        r"Windows\ServiceProfiles",
+    )
+
+
+def test_image_without_service_profiles_lists_only_its_users(tmp_path: Path) -> None:
+    """An image holding no ServiceProfiles folder yields the Users profiles alone."""
+    _hive(tmp_path, "Users", "alice", "NTUSER.DAT")
+    (tmp_path / "Windows" / "System32").mkdir(parents=True)
+
+    assert [profile.home for profile in discover_profiles(WindowsImage(tmp_path))] == [
+        r"Users\alice"
+    ]
+
+
 @pytest.mark.parametrize(
     ("files", "expected"),
     [
@@ -263,7 +339,7 @@ def test_build_context_binds_what_discovery_found(hive_files: HiveFiles) -> None
 
 
 def test_build_context_leaves_the_ledger_of_the_scan_alone(tmp_path: Path) -> None:
-    """Whoever starts the scan resets the ledger; building a context does not."""
+    """Building a context keeps the failures the ledger already holds."""
     ledger.record_check_failure("earlier_check", "lost before the context was built")
 
     build_context(tmp_path)
@@ -339,7 +415,7 @@ def test_hostname(
 
 
 def test_image_without_a_system_hive_has_no_hostname(tmp_path: Path) -> None:
-    """Without a SYSTEM hive the hostname stays blank and is never invented."""
+    """Without a SYSTEM hive the hostname stays blank."""
     assert build_context(tmp_path).hostname == ""
 
 
@@ -406,7 +482,7 @@ def test_image_without_a_system_hive_has_no_services(tmp_path: Path) -> None:
 def test_profile_sids_map_each_profile_folder_to_its_account_sid(
     hive_files: HiveFiles,
 ) -> None:
-    """ProfileImagePath is the one link between a Users folder and a SID."""
+    """ProfileImagePath is the one link between a profile folder and a SID."""
     hive_files.machine(
         "SOFTWARE",
         {
@@ -420,6 +496,9 @@ def test_profile_sids_map_each_profile_folder_to_its_account_sid(
             rf"{_PROFILE_LIST}\S-1-5-18": {
                 "ProfileImagePath": r"%systemroot%\system32\config\systemprofile"
             },
+            rf"{_PROFILE_LIST}\S-1-5-19": {
+                "ProfileImagePath": r"%systemroot%\ServiceProfiles\LocalService"
+            },
             rf"{_PROFILE_LIST}\S-1-5-21-7-8-9-1004": {"ProfileImagePath": "  "},
             rf"{_PROFILE_LIST}\S-1-5-21-7-8-9-1005": {"ProfileImagePath": 7},
             rf"{_PROFILE_LIST}\S-1-5-21-7-8-9-1006": {"Flags": 0},
@@ -430,7 +509,66 @@ def test_profile_sids_map_each_profile_folder_to_its_account_sid(
         "alice": _ALICE_SID,
         "bob": "S-1-5-21-7-8-9-1002",
         "systemprofile": "S-1-5-18",
+        "localservice": "S-1-5-19",
     }
+
+
+@pytest.mark.parametrize(
+    ("profile_keys", "expected"),
+    [
+        pytest.param(
+            {f"{_ALICE_SID}.bak": r"C:\Users\Alice"},
+            {"alice": _ALICE_SID},
+            id="backup_key_alone",
+        ),
+        pytest.param(
+            {_ALICE_SID: r"C:\Users\TEMP", f"{_ALICE_SID}.BAK": r"C:\Users\Alice"},
+            {"alice": _ALICE_SID, "temp": _ALICE_SID},
+            id="temporary_profile",
+        ),
+        pytest.param(
+            {f"{_ALICE_SID}.bak": r"C:\Users\Alice", _ALICE_SID: r"C:\Users\Alice"},
+            {"alice": _ALICE_SID},
+            id="both_keys_name_the_folder",
+        ),
+        pytest.param(
+            {
+                "S-1-5-21-7-8-9-1000.bak": r"C:\Users\Alice",
+                _ALICE_SID: r"C:\Users\Alice",
+            },
+            {"alice": _ALICE_SID},
+            id="live_key_of_a_recreated_account",
+        ),
+    ],
+)
+def test_profile_sids_map_a_backed_up_profile_to_its_account_sid(
+    hive_files: HiveFiles, profile_keys: dict[str, str], expected: dict[str, str]
+) -> None:
+    """A .bak key names its account's SID without the suffix; a live key wins."""
+    hive_files.machine(
+        "SOFTWARE",
+        {
+            rf"{_PROFILE_LIST}\{key}": {"ProfileImagePath": folder}
+            for key, folder in profile_keys.items()
+        },
+    )
+
+    assert build_context(hive_files.root).profile_sids == expected
+
+
+def test_reads_the_context_makes_for_itself_cost_no_coverage(tmp_path: Path) -> None:
+    """The hostname and the timeline lookups leave the hives checks asked for alone."""
+    context = build_context(tmp_path)
+
+    assert context.hostname == ""
+    assert context.profile_sids == {}
+    assert context.active_controlset == "ControlSet001"
+    assert context.inventory() == (
+        _not_collected("DEFAULT", essential=False),
+        _not_collected("SAM", essential=False),
+        _not_collected("SOFTWARE", essential=False),
+        _not_collected("SYSTEM", essential=False),
+    )
 
 
 @pytest.mark.parametrize(
@@ -449,7 +587,7 @@ def test_profile_sids_are_empty_without_a_profile_list(
 def test_user_hive_iteration_yields_only_the_hives_that_open(
     hive_files: HiveFiles,
 ) -> None:
-    """A profile without the hive, or with one that will not open, is passed over."""
+    """A profile lacking the hive, or whose hive fails to open, is passed over."""
     hive_files.ntuser("alice", {_RUN: {"Evil": "alice.exe"}})
     hive_files.usrclass("alice", {"CLSID": {"Marker": "alice classes"}})
     hive_files.ntuser("bob", {_RUN: {"Evil": "bob.exe"}})
@@ -504,37 +642,102 @@ def test_class_roots_without_a_software_hive_are_the_users_alone(
     assert [root.canonical_path for root in roots] == [r"HKU\alice\Software\Classes"]
 
 
-@pytest.mark.parametrize(
-    ("class_roots", "expected"),
-    [
-        pytest.param(
-            ("Classes", r"Classes\Wow6432Node"), "native.dll", id="native_view"
+def test_user_class_roots_leave_the_software_hive_unrequested(
+    hive_files: HiveFiles,
+) -> None:
+    """Only the users' own class roots are yielded, and SOFTWARE stays unread."""
+    hive_files.machine("SOFTWARE")
+    hive_files.usrclass("alice")
+    context = build_context(hive_files.root)
+
+    roots = list(context.user_class_roots())
+
+    assert [_described(root) for root in roots] == [
+        ("", r"HKU\alice\Software\Classes", AccessLevel.USER, "alice"),
+    ]
+    software = next(
+        record for record in context.inventory() if record.name == "SOFTWARE"
+    )
+    assert software.essential is False
+
+
+def test_wow64_view_reads_and_reports_below_wow6432node(hive_files: HiveFiles) -> None:
+    """The 32-bit view of a class root sits below Wow6432Node in the same hive."""
+    hive_files.machine("SOFTWARE")
+    hive_files.usrclass("alice")
+    roots = list(build_context(hive_files.root).class_roots())
+
+    views = [root.wow64_view() for root in roots]
+
+    assert [_described(view) for view in views] == [
+        (
+            r"Classes\Wow6432Node",
+            r"HKLM\SOFTWARE\Classes\Wow6432Node",
+            AccessLevel.SYSTEM,
+            "",
         ),
-        pytest.param((r"Classes\Wow6432Node",), "wow64.dll", id="only_the_32_bit_view"),
-        pytest.param((), "", id="registered_in_neither_view"),
+        (
+            "Wow6432Node",
+            r"HKU\alice\Software\Classes\Wow6432Node",
+            AccessLevel.USER,
+            "alice",
+        ),
+    ]
+    assert [view.hive for view in views] == [root.hive for root in roots]
+
+
+@pytest.mark.parametrize(
+    ("wow64", "user_server_key", "expected"),
+    [
+        pytest.param(False, "", "native.dll", id="machine_native_view"),
+        pytest.param(True, "", "wow64.dll", id="machine_32_bit_view"),
+        pytest.param(False, "CLSID", "user.dll", id="users_own_native_view_first"),
+        pytest.param(
+            True, r"Wow6432Node\CLSID", "user.dll", id="users_own_32_bit_view_first"
+        ),
+        pytest.param(
+            True, "CLSID", "wow64.dll", id="users_native_view_unread_in_32_bit"
+        ),
     ],
 )
-def test_inproc_server_reads_both_machine_views_native_first(
-    hive_files: HiveFiles, class_roots: tuple[str, ...], expected: str
+def test_view_inproc_server_falls_back_to_the_machine_view_of_its_bitness(
+    hive_files: HiveFiles, wow64: bool, user_server_key: str, expected: str
 ) -> None:
-    """A COM server registered only in the 32-bit view still yields its DLL."""
-    servers = {"Classes": "native.dll", r"Classes\Wow6432Node": "wow64.dll"}
+    """A class missing from a user's view is read from the same-bitness machine view."""
     hive_files.machine(
         "SOFTWARE",
         {
-            rf"{class_root}\CLSID\{_CLSID}\InprocServer32": {
-                "(Default)": servers[class_root]
-            }
-            for class_root in class_roots
+            rf"Classes\CLSID\{_CLSID}\InprocServer32": {"(Default)": "native.dll"},
+            rf"Classes\Wow6432Node\CLSID\{_CLSID}\InprocServer32": {
+                "(Default)": "wow64.dll"
+            },
         },
     )
+    user_keys = (
+        {rf"{user_server_key}\{_CLSID}\InprocServer32": {"(Default)": "user.dll"}}
+        if user_server_key
+        else {}
+    )
+    hive_files.usrclass("alice", user_keys)
+    context = build_context(hive_files.root)
+    (user_root,) = context.user_class_roots()
+    view = user_root.wow64_view() if wow64 else user_root
 
-    assert build_context(hive_files.root).inproc_server(_CLSID) == expected
+    assert context.view_inproc_server(view, _CLSID, wow64) == expected
 
 
-def test_inproc_server_is_empty_without_a_software_hive(tmp_path: Path) -> None:
-    """Without the SOFTWARE hive no class can be resolved, and nothing is raised."""
-    assert build_context(tmp_path).inproc_server(_CLSID) == ""
+def test_view_inproc_server_without_a_software_hive_reads_the_view_alone(
+    hive_files: HiveFiles,
+) -> None:
+    """Without SOFTWARE a class resolves from the user's view, else to nothing."""
+    hive_files.usrclass(
+        "alice", {rf"CLSID\{_CLSID}\InprocServer32": {"(Default)": "user.dll"}}
+    )
+    context = build_context(hive_files.root)
+    (user_root,) = context.user_class_roots()
+
+    assert context.view_inproc_server(user_root, _CLSID, wow64=False) == "user.dll"
+    assert context.view_inproc_server(user_root.wow64_view(), _CLSID, wow64=True) == ""
 
 
 def test_path_key_folds_case_as_windows_compares_names(tmp_path: Path) -> None:
@@ -558,9 +761,6 @@ def test_resolve_inspects_the_file_a_finding_names_inside_the_image(
     assert resolved.sha256 == hashlib.sha256(b"MZ").hexdigest()
 
 
-# One record names its key by account SID and the other by the numbered control
-# set, so both matches prove the context handed its ProfileList map and its
-# active control set to the time sources. The dates lie well in the past.
 def test_timestamp_dates_a_user_key_through_the_sid_of_its_profile(
     hive_files: HiveFiles, event_logs: EventLogs
 ) -> None:
@@ -569,7 +769,6 @@ def test_timestamp_dates_a_user_key_through_the_sid_of_its_profile(
         "SOFTWARE",
         {rf"{_PROFILE_LIST}\{_ALICE_SID}": {"ProfileImagePath": r"C:\Users\alice"}},
     )
-    hive_files.machine("SYSTEM", {"Select": {"Current": 2}})
     written = datetime(2024, 3, 5, 9, 30, 0)
     event_logs.seed(
         "Microsoft-Windows-Sysmon%4Operational.evtx",
@@ -579,7 +778,7 @@ def test_timestamp_dates_a_user_key_through_the_sid_of_its_profile(
         FakeEventRecord(
             13,
             "TargetObject",
-            r"HKLM\SYSTEM\ControlSet002\Services\Evil\ImagePath",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\Evil\ImagePath",
             10,
             when=written,
         ),
@@ -588,7 +787,7 @@ def test_timestamp_dates_a_user_key_through_the_sid_of_its_profile(
 
     user_key = context.timestamp(Finding(path=rf"HKU\alice\{_RUN}\Evil"))
     service = context.timestamp(
-        Finding(path=r"HKLM\SYSTEM\CurrentControlSet\Services\Evil\ImagePath")
+        Finding(path=r"HKLM\SYSTEM\ControlSet002\Services\Evil\ImagePath")
     )
     unknown_user = context.timestamp(Finding(path=rf"HKU\bob\{_RUN}\Evil"))
 
@@ -682,7 +881,7 @@ def test_standalone_user_hive_is_reported_under_its_file_name(
 
 
 def test_inventory_states_what_became_of_every_hive(hive_files: HiveFiles) -> None:
-    """Each expected hive is opened, failed, unread or not collected, by name."""
+    """Each expected hive is reported by name as opened, failed, unread or absent."""
     root = hive_files.root.resolve()
     hive_files.machine("SOFTWARE")
     system = _hive(root, *_CONFIG, "SYSTEM")
@@ -727,26 +926,26 @@ def test_inventory_states_what_became_of_every_hive(hive_files: HiveFiles) -> No
             path=str(hive_files.usrclass_path("alice").resolve()),
             loss=HIVE_NOT_READ,
         ),
-        _not_collected("AMCACHE.HVE", essential=False),
         _not_collected("DEFAULT", essential=False),
-        _not_collected("SECURITY", essential=False),
     )
 
 
 def test_inventory_of_an_empty_image_names_every_machine_hive(tmp_path: Path) -> None:
-    """Every absent machine hive is named, and SOFTWARE and SYSTEM cost coverage."""
-    inventory = build_context(tmp_path).inventory()
+    """Every absent machine hive is named; those the scan asked for cost coverage."""
+    context = build_context(tmp_path)
+    context.machine_hive("sam")
+    context.machine_key("SYSTEM", "Select")
+
+    inventory = context.inventory()
 
     assert inventory == (
-        _not_collected("AMCACHE.HVE", essential=False),
         _not_collected("DEFAULT", essential=False),
-        _not_collected("SAM", essential=False),
-        _not_collected("SECURITY", essential=False),
-        _not_collected("SOFTWARE", essential=True),
+        _not_collected("SAM", essential=True),
+        _not_collected("SOFTWARE", essential=False),
         _not_collected("SYSTEM", essential=True),
     )
     assert [record.name for record in inventory if record.loses_coverage] == [
-        "SOFTWARE",
+        "SAM",
         "SYSTEM",
     ]
 
@@ -769,9 +968,6 @@ def _path_of_length(root: Path, length: int) -> Path:
     return root / ("h" * padding)
 
 
-# A hive is recorded when it is opened and looked up when the inventory is
-# written. Derived two ways, the identity would report a parsed hive as never
-# read, in the same report that carries its findings.
 @pytest.mark.parametrize(
     "spelling",
     ["detour", "unresolvable", "past_the_long_path_limit"],
@@ -799,9 +995,7 @@ def test_inventory_finds_the_attempt_of_a_hive_however_its_path_is_spelled(
             essential=True,
             loss=HIVE_NOT_READ,
         ),
-        _not_collected("AMCACHE.HVE", essential=False),
         _not_collected("DEFAULT", essential=False),
         _not_collected("SAM", essential=False),
-        _not_collected("SECURITY", essential=False),
-        _not_collected("SYSTEM", essential=True),
+        _not_collected("SYSTEM", essential=False),
     )

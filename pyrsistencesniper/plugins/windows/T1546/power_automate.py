@@ -7,7 +7,6 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 
 _STORE_ROOT = r"AppData\Local\Microsoft\Power Automate Desktop"
-_STORES: tuple[str, ...] = ("Flows", "Scripts")
 
 
 @register_plugin
@@ -26,17 +25,14 @@ class PowerAutomate(WindowsPlugin):
     )
 
     def run(self) -> list[Finding]:
-        """Report every desktop flow and script stored under a user's profile."""
+        """Report each folder of the Flows and Scripts stores of every user."""
         findings: list[Finding] = []
         for profile in self.context.user_profiles:
-            for store in _STORES:
-                directory = self.filesystem.resolve(
-                    f"Users\\{profile.username}\\{_STORE_ROOT}\\{store}"
-                )
-                if directory is None:
+            store_root = rf"{profile.home}\{_STORE_ROOT}"
+            for store_folder in ("Flows", "Scripts"):
+                store = self.filesystem.resolve(rf"{store_root}\{store_folder}")
+                if store is None:
                     continue
-                # The value is a folder name. Parsed as a command line, a flow
-                # called cmd.exe would borrow that file.
                 findings.extend(
                     self.make_finding(
                         path=self.filesystem.image_relative(entry),
@@ -44,6 +40,6 @@ class PowerAutomate(WindowsPlugin):
                         access=AccessLevel.USER,
                         command="",
                     )
-                    for entry in self.filesystem.directories(directory)
+                    for entry in self.filesystem.directories(store)
                 )
         return findings

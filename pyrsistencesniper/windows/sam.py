@@ -1,9 +1,9 @@
-"""Shared SAM account helpers used by more than one account-persistence check."""
+"""SAM and SpecialAccounts helpers shared by the account-persistence checks."""
 
 from __future__ import annotations
 
-import logging
-import struct
+import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from pyrsistencesniper.windows.registry import RegistryNode
@@ -11,34 +11,60 @@ from pyrsistencesniper.windows.registry import RegistryNode
 if TYPE_CHECKING:
     from pyrsistencesniper.windows.context import WindowsContext
 
-logger = logging.getLogger(__name__)
+_SOFTWARE_HIVE = "SOFTWARE"
 
-USERS_PATH = r"SAM\Domains\Account\Users"
+USERS_KEY = r"SAM\Domains\Account\Users"
 USER_LIST_KEY = r"Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList"
-USER_LIST_REPORT_KEY = rf"HKLM\SOFTWARE\{USER_LIST_KEY}"
+USER_LIST_REPORT_KEY = rf"HKLM\{_SOFTWARE_HIVE}\{USER_LIST_KEY}"
 
-_HIDDEN_FROM_SIGN_IN = 0
+_HIDE_BY_NAME = 0x00000000
+_HIDE_BY_PREFIX = 0x00010000
 _DWORD_SIZE = 4
+_RID_KEY_NAME = re.compile(r"[0-9A-Fa-f]{8}")
+_LAST_BMP_CODE_POINT = 0xFFFF
+
+
+@dataclass(frozen=True, slots=True)
+class HiddenAccountEntry:
+    """A UserList entry hiding the account it names, or every name it prefixes."""
+
+    name: str
+    by_prefix: bool
+
+    def hides(self, account_name: str) -> bool:
+        """Return whether the entry hides a SAM name by one-to-one BMP upper case."""
+        entry_name = _ordinal_upper(self.name)
+        sam_name = _ordinal_upper(account_name)
+        if self.by_prefix:
+            return sam_name.startswith(entry_name)
+        return sam_name == entry_name
+
+
+def _ordinal_upper(text: str) -> str:
+    """Upper-case each BMP character whose upper case maps one-to-one back to it."""
+    return "".join(
+        upper
+        if ord(character) <= _LAST_BMP_CODE_POINT
+        and len(upper := character.upper()) == 1
+        and upper.lower() == character
+        else character
+        for character in text
+    )
 
 
 def dword_at(blob: bytes, offset: int) -> int | None:
     """Read a little-endian DWORD of a SAM structure, or None when it is too short."""
-    if offset < 0 or len(blob) < offset + _DWORD_SIZE:
-        return None
-    value: int = struct.unpack_from("<I", blob, offset)[0]
-    return value
+    end = offset + _DWORD_SIZE
+    return None if len(blob) < end else int.from_bytes(blob[offset:end], "little")
 
 
 def relative_id(subkey_name: str) -> int | None:
-    """Return the RID a SAM user subkey name spells in hex, or None for another key."""
-    try:
-        return int(subkey_name, 16)
-    except ValueError:
-        return None
+    """Return the RID a SAM subkey name spells in eight hex digits, or None."""
+    return int(subkey_name, 16) if _RID_KEY_NAME.fullmatch(subkey_name) else None
 
 
-def user_rid_nodes(tree: RegistryNode) -> list[tuple[str, int, RegistryNode]]:
-    """Return (subkey name, RID, node) for each user subkey of the Users key."""
+def rid_subkeys(tree: RegistryNode) -> list[tuple[str, int, RegistryNode]]:
+    """Return (subkey name, RID, node) for each subkey of a key named by a RID."""
     return [
         (subkey_name, rid, child_node)
         for subkey_name, child_node in tree.children()
@@ -46,27 +72,15 @@ def user_rid_nodes(tree: RegistryNode) -> list[tuple[str, int, RegistryNode]]:
     ]
 
 
-def hides_account(entry_value: object) -> bool:
-    """Report whether a UserList entry is the zero that hides the account."""
-    # Any other setting leaves the account on the sign-in screen, so the
-    # technique is not in use.
-    return isinstance(entry_value, int) and entry_value == _HIDDEN_FROM_SIGN_IN
-
-
-def hidden_accounts(context: WindowsContext) -> list[str]:
-    """Return the accounts SpecialAccounts hides, named as the hive spells them."""
-    user_list = context.machine_key("SOFTWARE", USER_LIST_KEY)
+def hidden_accounts(context: WindowsContext) -> list[HiddenAccountEntry]:
+    """Return the UserList entries that hide accounts from the sign-in screen."""
+    user_list = context.machine_key(_SOFTWARE_HIVE, USER_LIST_KEY)
     if user_list is None:
         return []
-    return [
-        account_name
-        for account_name, entry_value in user_list.values()
-        if account_name and hides_account(entry_value)
-    ]
-
-
-def hidden_account_names(context: WindowsContext) -> set[str]:
-    """Return the casefolded names SpecialAccounts hides from the sign-in screen."""
-    # Casefolded for callers that match these against SAM account names,
-    # which the UserList entry need not agree with on case.
-    return {name.casefold() for name in hidden_accounts(context)}
+    entries: list[HiddenAccountEntry] = []
+    for entry_name, entry_value in user_list.values():
+        if entry_value == _HIDE_BY_PREFIX:
+            entries.append(HiddenAccountEntry(entry_name, by_prefix=True))
+        elif entry_name and entry_value == _HIDE_BY_NAME:
+            entries.append(HiddenAccountEntry(entry_name, by_prefix=False))
+    return entries

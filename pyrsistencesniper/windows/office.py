@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-# Office 2010, 2013 and 2016 onward, which still writes 16.0
+# Office 2010 and 2013, then 16.0 for every release since Office 2016
 OFFICE_VERSIONS: tuple[str, ...] = ("14.0", "15.0", "16.0")
 
-# A Click-to-Run install mirrors the machine registry below this key of the
-# SOFTWARE hive, and Office reads its machine settings through that mirror.
-CLICK_TO_RUN_MACHINE: str = r"Microsoft\Office\ClickToRun\REGISTRY\MACHINE"
+_OFFICE_KEY = r"Microsoft\Office"
+_SOFTWARE_OFFICE_KEY = rf"Software\{_OFFICE_KEY}"
 
+CLICK_TO_RUN_MACHINE = rf"{_OFFICE_KEY}\ClickToRun\REGISTRY\MACHINE"
 MACHINE_OFFICE_ROOTS: tuple[str, ...] = (
-    r"Microsoft\Office",
-    rf"{CLICK_TO_RUN_MACHINE}\Software\Microsoft\Office",
+    _OFFICE_KEY,
+    rf"{CLICK_TO_RUN_MACHINE}\{_SOFTWARE_OFFICE_KEY}",
 )
-USER_OFFICE_ROOT: str = r"Software\Microsoft\Office"
+USER_OFFICE_ROOT = _SOFTWARE_OFFICE_KEY
 
 
 def application_keys(office_root: str, application: str) -> list[str]:

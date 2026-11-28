@@ -1,4 +1,4 @@
-"""Detection for Font Drivers."""
+"""Detection for the DLLs the Font Drivers key registers."""
 
 from __future__ import annotations
 
@@ -17,8 +17,10 @@ class FontDrivers(WindowsPlugin):
         technique="Font Drivers",
         mitre_id="T1547",
         description=(
-            "The Font Drivers key names DLLs the font subsystem loads at boot. It is a "
-            "legacy mechanism that still works on modern Windows."
+            "The Font Drivers key names kernel font driver DLLs that win32k loaded at "
+            "boot on older Windows. Windows 10 1709 and later ship no ATMFD.DLL. On "
+            "build 26100 no component reads the key, so an entry there is a leftover "
+            "or a planted value."
         ),
         targets=(
             RegistryTarget(

@@ -1,4 +1,4 @@
-"""Check for the DLL override of the NL6 content indexing languages."""
+"""Check for the word breaker and stemmer DLL overrides of the NL6 languages."""
 
 from __future__ import annotations
 
@@ -10,21 +10,23 @@ from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
 @register_plugin
 class ContentIndexDll(WindowsPlugin):
-    """Reports the DLLOverridePath of every ContentIndex language key."""
+    """Reports the word breaker and stemmer DLL overrides of every language key."""
 
     definition = CheckDefinition(
         id="content_index_dll",
         technique="NL6 ContentIndex DLL Override",
         mitre_id="T1574",
         description=(
-            "DLLOverridePath under a ContentIndex\\Language subkey names a DLL the "
-            "Windows Search indexer loads in place of the default NL6 content indexing "
-            "DLL. The value is normally absent."
+            "WBDLLPathOverride and StemmerDLLPathOverride under a "
+            "ContentIndex\\Language subkey name the word breaker and stemmer DLLs the "
+            "Windows Search language components load for that language in place of "
+            "the servers its WBreakerClass and StemmerClass register. Both values are "
+            "normally absent."
         ),
         targets=(
             RegistryTarget(
                 path=r"SYSTEM\{controlset}\Control\ContentIndex\Language",
-                values="DLLOverridePath",
+                values=("WBDLLPathOverride", "StemmerDLLPathOverride"),
                 recurse=True,
                 scope=HiveScope.HKLM,
             ),

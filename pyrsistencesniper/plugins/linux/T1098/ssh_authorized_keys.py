@@ -1,4 +1,4 @@
-"""Detection for SSH authorized keys."""
+"""Detection for the keys in the authorized_keys files sshd reads by default."""
 
 from __future__ import annotations
 
@@ -6,12 +6,34 @@ from pyrsistencesniper.core.models import CheckDefinition, FileWriteTime, Findin
 from pyrsistencesniper.linux.engine import access_for
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.linux.base import LinuxPlugin
+from pyrsistencesniper.posix.passwd import Account
 from pyrsistencesniper.posix.ssh import parse_authorized_keys
 
-# OpenSSH reads both files by default; the second is a legacy name few
-# administrators remember to check.
-_KEY_FILES = (".ssh/authorized_keys", ".ssh/authorized_keys2")
-_MAX_KEY_FILE_BYTES = 4 << 20
+DEFAULT_KEY_FILES = (".ssh/authorized_keys", ".ssh/authorized_keys2")
+MAX_KEY_FILE_BYTES = 4 << 20
+
+
+def default_key_files(account: Account) -> list[str]:
+    """Return the key files sshd reads by default for an account, below its home."""
+    home = account.home.rstrip("/")
+    return [f"{home}/{relative}" for relative in DEFAULT_KEY_FILES]
+
+
+def key_findings(
+    check: LinuxPlugin, key_file: str, text: str, account: Account
+) -> list[Finding]:
+    """Return a finding for each key a key file's text lets log in as an account."""
+    access = access_for(account)
+    return [
+        check.make_finding(
+            path=key_file,
+            value=key.summary,
+            access=access,
+            command=key.forced_command,
+            time_evidence=(FileWriteTime(path=key_file),),
+        )
+        for key in parse_authorized_keys(text)
+    ]
 
 
 @register_plugin
@@ -29,22 +51,10 @@ class SshAuthorizedKeys(LinuxPlugin):
     )
 
     def run(self) -> list[Finding]:
-        """Report every key of every account, with the command it forces if any."""
-        # The value shown is the key. The forced command is what a login runs,
-        # and without one nothing is executed.
+        """Report each key of every home's default key files and its forced command."""
         findings: list[Finding] = []
         for account in self.context.user_homes:
-            for relative in _KEY_FILES:
-                key_file = f"{account.home.rstrip('/')}/{relative}"
-                text = self._read_text(key_file, _MAX_KEY_FILE_BYTES)
-                findings.extend(
-                    self.make_finding(
-                        path=key_file,
-                        value=key.summary,
-                        access=access_for(account),
-                        command=key.forced_command,
-                        time_evidence=(FileWriteTime(path=key_file),),
-                    )
-                    for key in parse_authorized_keys(text)
-                )
+            for key_file in default_key_files(account):
+                text = self._read_text(key_file, MAX_KEY_FILE_BYTES)
+                findings.extend(key_findings(self, key_file, text, account))
         return findings

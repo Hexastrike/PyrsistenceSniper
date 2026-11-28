@@ -5,14 +5,22 @@ from __future__ import annotations
 from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
-from pyrsistencesniper.windows.registry import registry_value_to_str
+from pyrsistencesniper.windows.registry import RegistryNode, registry_value_to_str
 
-_APP_PATHS = r"Microsoft\Windows\CurrentVersion\App Paths"
+_APP_PATHS_KEY = r"Microsoft\Windows\CurrentVersion\App Paths"
+_USER_APP_PATHS_KEY = rf"Software\{_APP_PATHS_KEY}"
+
+
+def _launched_executable(default: object) -> str | None:
+    """Return the executable an entry's default names, None for a list or a number."""
+    if isinstance(default, list | int):
+        return None
+    return registry_value_to_str(default)
 
 
 @register_plugin
 class AppPaths(WindowsPlugin):
-    """Reports the executable every machine-wide App Paths entry points at."""
+    """Reports the executable each machine and user App Paths entry names."""
 
     definition = CheckDefinition(
         id="app_paths",
@@ -24,23 +32,38 @@ class AppPaths(WindowsPlugin):
         ),
     )
 
-    # Hand-written because the entry is reported under its own key: the engine
-    # would name the unnamed value and report ...\App Paths\<name>\(Default).
     def run(self) -> list[Finding]:
-        """Report the executable each App Paths entry maps a program name onto."""
-        app_paths = self.context.machine_key("SOFTWARE", _APP_PATHS)
+        """Report each machine and user App Paths entry under the entry's own key."""
+        findings = self._entry_findings(
+            self.context.machine_key("SOFTWARE", _APP_PATHS_KEY),
+            rf"HKLM\SOFTWARE\{_APP_PATHS_KEY}",
+            AccessLevel.SYSTEM,
+        )
+        for user_profile, hive in self.context.iter_user_hives():
+            findings.extend(
+                self._entry_findings(
+                    self.registry.open_key(hive, _USER_APP_PATHS_KEY),
+                    rf"HKU\{user_profile.username}\{_USER_APP_PATHS_KEY}",
+                    AccessLevel.USER,
+                )
+            )
+        return findings
+
+    def _entry_findings(
+        self, app_paths: RegistryNode | None, report_key: str, access: AccessLevel
+    ) -> list[Finding]:
+        """Report the executable each subkey of one App Paths key names by default."""
         if app_paths is None:
             return []
-
         findings: list[Finding] = []
-        for app_name, node in app_paths.children():
-            executable = registry_value_to_str(node.get("(Default)"))
+        for app_name, entry in app_paths.children():
+            executable = _launched_executable(entry.get("(Default)"))
             if executable is not None:
                 findings.append(
                     self.make_finding(
-                        path=f"HKLM\\SOFTWARE\\{_APP_PATHS}\\{app_name}",
+                        path=rf"{report_key}\{app_name}",
                         value=executable,
-                        access=AccessLevel.SYSTEM,
+                        access=access,
                     )
                 )
         return findings

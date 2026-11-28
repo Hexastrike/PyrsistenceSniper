@@ -24,11 +24,6 @@ from pyrsistencesniper.plugins import (
 from pyrsistencesniper.plugins import linux as linux_plugins
 from pyrsistencesniper.plugins.base import PersistencePlugin
 
-# The number of checks each platform ships. A check that stops registering
-# drops out of every scan without an error, so the count is pinned here and a
-# check added or retired on purpose changes it in this one place.
-_SHIPPED_CHECKS = {"linux": 5, "windows": 125}
-
 _PROBE_SOURCES: dict[str, str] = {
     "probe_broken_package/__init__.py": 'raise ImportError("no probe_dependency")',
     "probe_broken_package/probe_hidden_child.py": "",
@@ -40,8 +35,6 @@ _PROBE_SOURCES: dict[str, str] = {
     "probe_healthy_package/probe_nested_module.py": "",
 }
 
-# A module below a package that would not import is lost with that package and
-# is reported under the package's name.
 _LOST_PROBES = {
     "probe_broken_package": "ImportError: no probe_dependency",
     "probe_crashing_module": "RuntimeError: probe module blew up",
@@ -64,7 +57,7 @@ class _FirstCheck(PersistencePlugin):
     platform = "stub"
 
     def run(self) -> list[Finding]:
-        """Find nothing."""
+        """Return no findings."""
         return []
 
 
@@ -115,11 +108,11 @@ def test_broken_module_costs_its_own_checks_and_is_recorded_with_its_cause(
     package: ModuleType,
     platform: str,
 ) -> None:
-    """Whatever a module or package raises, it is named once and its siblings load."""
+    """A failing module or package is recorded once by name and its siblings load."""
     prefix = f"{package.__name__}."
     with (
         _grafted_probes(package, tmp_path),
-        caplog.at_level(logging.WARNING, logger="pyrsistencesniper.plugins"),
+        caplog.at_level(logging.WARNING, logger=ledger.__name__),
     ):
         discover_plugins(platform)
 
@@ -128,15 +121,15 @@ def test_broken_module_costs_its_own_checks_and_is_recorded_with_its_cause(
         }
         assert _probe_modules() == {prefix + name for name in _IMPORTED_PROBES}
     assert sorted(caplog.messages) == [
-        f"Failed to import plugin module {prefix}{name}"
-        for name in sorted(_LOST_PROBES)
+        f"Check {prefix}{name} failed and produced no findings: {reason}"
+        for name, reason in sorted(_LOST_PROBES.items())
     ]
 
 
 def test_discovery_of_one_platform_imports_no_other_platforms_modules(
     tmp_path: Path,
 ) -> None:
-    """A Linux scan neither pays for nor fails on a module outside its package."""
+    """Discovery for Linux leaves the modules beside the Linux package unimported."""
     with _grafted_probes(plugins, tmp_path):
         discover_plugins("linux")
 
@@ -145,17 +138,18 @@ def test_discovery_of_one_platform_imports_no_other_platforms_modules(
 
 
 def test_shipped_plugin_tree_registers_every_check_and_loses_none() -> None:
-    """The shipped tree imports cleanly and registers the pinned number of checks."""
+    """The shipped tree imports cleanly with the pinned check count per platform."""
     discover_plugins()
 
     assert ledger.failures() == ()
-    assert Counter(check.platform for check in PLUGIN_REGISTRY.values()) == (
-        _SHIPPED_CHECKS
-    )
+    assert Counter(check.platform for check in PLUGIN_REGISTRY.values()) == {
+        "linux": 41,
+        "windows": 125,
+    }
 
 
-def test_two_checks_cannot_share_an_id() -> None:
-    """Overwriting a duplicate id would drop the replaced check from every scan."""
+def test_second_check_with_a_taken_id_is_refused() -> None:
+    """Registering another class under a taken id raises and keeps the first class."""
     with patch.dict(PLUGIN_REGISTRY, {}, clear=True):
         register_plugin(_FirstCheck)
 
@@ -169,8 +163,8 @@ def test_two_checks_cannot_share_an_id() -> None:
     )
 
 
-def test_registering_a_check_again_is_harmless() -> None:
-    """A module imported twice registers the same class, which is accepted."""
+def test_registering_the_same_check_twice_keeps_one_entry() -> None:
+    """Registering the same class again returns it and keeps a single entry."""
     with patch.dict(PLUGIN_REGISTRY, {}, clear=True):
         assert register_plugin(_FirstCheck) is _FirstCheck
         assert register_plugin(_FirstCheck) is _FirstCheck

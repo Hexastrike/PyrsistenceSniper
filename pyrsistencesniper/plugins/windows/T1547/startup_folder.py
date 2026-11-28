@@ -2,65 +2,70 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from pathlib import Path
 
 from pyrsistencesniper.core.ledger import record_artifact_failure
 from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
-from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
-from pyrsistencesniper.windows.paths import expand_env_vars, image_relative_path
-from pyrsistencesniper.windows.registry import (
-    HiveProtocol,
-    registry_key_join,
-    registry_value_strings,
+from pyrsistencesniper.windows.engine import (
+    HiveScope,
+    RegistryHit,
+    RegistryTarget,
+    read_targets,
 )
+from pyrsistencesniper.windows.paths import (
+    ascii_lower,
+    expand_env_vars,
+    image_relative_path,
+    path_drive,
+    win32_names,
+)
+from pyrsistencesniper.windows.registry import HiveProtocol, registry_value_strings
 from pyrsistencesniper.windows.shortcut import (
     describe_shortcut_entry,
     resolve_shortcut_target,
 )
 
-_EXPLORER_KEY = r"Microsoft\Windows\CurrentVersion\Explorer"
-_USER_SHELL_FOLDERS_KEY = f"{_EXPLORER_KEY}\\User Shell Folders"
-_SHELL_FOLDERS_KEY = f"{_EXPLORER_KEY}\\Shell Folders"
-_COMMON_STARTUP_VALUE = "Common Startup"
-_USER_STARTUP_VALUE = "Startup"
-
+_USER_SHELL_FOLDERS_KEY = (
+    r"Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+)
+_NTUSER_USER_SHELL_FOLDERS_KEY = rf"Software\{_USER_SHELL_FOLDERS_KEY}"
 _DEFAULT_COMMON_STARTUP = r"ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
-_DEFAULT_USER_STARTUP = (
+_DEFAULT_USER_STARTUP_FORMAT = (
     r"Users\{username}\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
 )
 
-# A redirect turns every file in the target directory into a hashed, PE-parsed
-# finding. The densest Start Menu folder measured on a loaded workstation holds
-# 24 files, so 256 clears any real Startup folder by an order of magnitude and
-# still refuses to walk a 4,609-file redirect.
-_MAX_ENTRIES_PER_FOLDER = 256
-
-# A registry value has no useful length limit, and the ledger shows this text
-# on one report line.
+_MAX_FILES_EXAMINED_PER_FOLDER = 256
 _MAX_REPORTED_PATH_CHARS = 260
 
 
 def _folder_identity(windows_path: str) -> str:
-    """Return a folder path in the form every spelling of that folder shares."""
-    return image_relative_path(windows_path).rstrip("\\").casefold()
+    """Return the folder Win32 opens for a path, drive-less with A to Z lowered."""
+    relative = image_relative_path(windows_path)
+    names = win32_names(relative)
+    return ascii_lower(relative if names is None else "\\".join(names))
 
 
-def _is_redirect(finding: Finding) -> bool:
-    """Report whether a Startup value names a folder other than the default one."""
-    if finding.access_gained is AccessLevel.SYSTEM:
+def _names_other_drive(windows_path: str) -> bool:
+    """Report whether a path names a drive letter other than the system drive C:."""
+    drive = path_drive(windows_path)
+    return bool(drive) and ascii_lower(drive) != "c:"
+
+
+def _is_redirect(hit: RegistryHit) -> bool:
+    """Report whether a Startup value names a folder other than its default one."""
+    if hit.access is AccessLevel.SYSTEM:
         username, default = "", _DEFAULT_COMMON_STARTUP
     else:
-        # The engine reports a per-user value under HKU\<profile name>.
-        username = finding.path.split("\\")[1]
-        default = _DEFAULT_USER_STARTUP.format(username=username)
-    named = expand_env_vars(finding.value, username)
-    return _folder_identity(named) != _folder_identity(default)
+        username = hit.path.removeprefix("HKU\\").partition("\\")[0]
+        default = _DEFAULT_USER_STARTUP_FORMAT.format(username=username)
+    named = expand_env_vars(hit.value, username)
+    return _names_other_drive(named) or (
+        _folder_identity(named) != _folder_identity(default)
+    )
 
 
-# One check owns the files and the other the redirect, so that no file is
-# listed twice: this one walks the folder in use, redirected or not.
 @register_plugin
 class StartupFolder(WindowsPlugin):
     """Reports every file in the Startup folder the machine and each profile use."""
@@ -76,74 +81,82 @@ class StartupFolder(WindowsPlugin):
     )
 
     def run(self) -> list[Finding]:
-        """Report the files of the machine-wide Startup folder, then of each user's."""
-        named = self._named_folder(
-            self.context.machine_hive("SOFTWARE"), "", _COMMON_STARTUP_VALUE
+        """Report the files of the machine's Startup folder, then of every profile's."""
+        common_startup = self._startup_folder(
+            self.context.machine_hive("SOFTWARE"),
+            _USER_SHELL_FOLDERS_KEY,
+            "Common Startup",
+            _DEFAULT_COMMON_STARTUP,
         )
-        findings = self._folder_findings(
-            named or _DEFAULT_COMMON_STARTUP, AccessLevel.SYSTEM
-        )
-        # A profile whose hive is missing or unreadable still has a Startup
-        # folder that runs, so it is walked at the default location.
+        findings = self._folder_findings(common_startup, AccessLevel.SYSTEM)
         user_hives = {
             profile.username: hive for profile, hive in self.context.iter_user_hives()
         }
         for profile in self.context.user_profiles:
             username = profile.username
-            named = self._named_folder(
-                user_hives.get(username), "Software", _USER_STARTUP_VALUE, username
+            user_startup = self._startup_folder(
+                user_hives.get(username),
+                _NTUSER_USER_SHELL_FOLDERS_KEY,
+                "Startup",
+                _DEFAULT_USER_STARTUP_FORMAT.format(username=username),
+                username,
             )
-            default = _DEFAULT_USER_STARTUP.format(username=username)
             findings.extend(
-                self._folder_findings(named or default, AccessLevel.USER, username)
+                self._folder_findings(user_startup, AccessLevel.USER, username)
             )
         return findings
 
-    def _named_folder(
+    def _startup_folder(
         self,
         hive: HiveProtocol | None,
-        hive_root: str,
+        key_path: str,
         value_name: str,
+        default: str,
         username: str = "",
     ) -> str:
-        """Return the folder the shell folder values name, empty when they name none."""
+        """Return the folder a User Shell Folders value names, else the default one."""
         if hive is None:
-            return ""
-        for key in (_USER_SHELL_FOLDERS_KEY, _SHELL_FOLDERS_KEY):
-            node = self.registry.open_key(hive, registry_key_join(hive_root, key))
-            named = registry_value_strings(node.get(value_name)) if node else []
-            if named:
-                return expand_env_vars(named[0], username)
-        return ""
+            return default
+        node = self.registry.open_key(hive, key_path)
+        named = [] if node is None else registry_value_strings(node.get(value_name))
+        return expand_env_vars(named[0], username) if named else default
 
     def _folder_findings(
         self, startup_path: str, access: AccessLevel, username: str = ""
     ) -> list[Finding]:
         """Report every file of one Startup folder as an entry that runs at logon."""
-        folder = self.filesystem.resolve(startup_path)
+        folder = (
+            None
+            if _names_other_drive(startup_path)
+            else self.filesystem.resolve(startup_path)
+        )
         if folder is None:
             record_artifact_failure(
                 self.definition.id,
                 startup_path[:_MAX_REPORTED_PATH_CHARS],
-                "the Startup folder is not a path inside the image, so the files "
-                "that run from it were not examined",
+                "the Startup folder maps to no folder below the image root, so the "
+                "files that run from it were left unexamined",
             )
             return []
-        findings: list[Finding] = []
-        for entry in self._folder_files(folder, _MAX_ENTRIES_PER_FOLDER):
-            artifact = self.filesystem.image_relative(entry)
-            target, arguments = resolve_shortcut_target(
-                self.definition.id, entry, artifact, username
-            )
-            findings.append(
-                self.make_finding(
-                    path=artifact,
-                    value=describe_shortcut_entry(entry, target, arguments),
-                    access=access,
-                    resolve_target=target or artifact,
-                )
-            )
-        return findings
+        return [
+            self._entry_finding(entry, access, username)
+            for entry in self._folder_files(folder, _MAX_FILES_EXAMINED_PER_FOLDER)
+        ]
+
+    def _entry_finding(
+        self, entry: Path, access: AccessLevel, username: str
+    ) -> Finding:
+        """Report one Startup entry by the program it runs, a shortcut by its target."""
+        artifact = self.filesystem.image_relative(entry)
+        target, arguments = resolve_shortcut_target(
+            self.definition.id, entry, artifact, username
+        )
+        return self.make_finding(
+            path=artifact,
+            value=describe_shortcut_entry(entry, target, arguments),
+            access=access,
+            resolve_target=target or artifact,
+        )
 
 
 @register_plugin
@@ -155,34 +168,30 @@ class ShellFoldersStartup(WindowsPlugin):
         technique="Shell Folders Startup Redirect",
         mitre_id="T1547.001",
         description=(
-            "The Startup values under Shell Folders and User Shell Folders name the "
-            "Startup folder, so redirecting one makes every file in the new directory "
-            "run at logon. The files in it are listed by the startup_folder check."
+            "The Common Startup and Startup values under User Shell Folders name the "
+            "Startup folders, so redirecting one makes the files in the new folder "
+            "run at logon. The startup_folder check lists the files in it."
         ),
         targets=(
             RegistryTarget(
-                path=f"SOFTWARE\\{_USER_SHELL_FOLDERS_KEY}",
-                values=_COMMON_STARTUP_VALUE,
+                path=rf"SOFTWARE\{_USER_SHELL_FOLDERS_KEY}",
+                values="Common Startup",
                 scope=HiveScope.HKLM,
             ),
             RegistryTarget(
-                path=f"Software\\{_SHELL_FOLDERS_KEY}",
-                values=_USER_STARTUP_VALUE,
-                scope=HiveScope.HKU,
-            ),
-            RegistryTarget(
-                path=f"Software\\{_USER_SHELL_FOLDERS_KEY}",
-                values=_USER_STARTUP_VALUE,
+                path=_NTUSER_USER_SHELL_FOLDERS_KEY,
+                values="Startup",
                 scope=HiveScope.HKU,
             ),
         ),
     )
 
     def run(self) -> list[Finding]:
-        """Report the declared Startup values that leave the default folder."""
-        # The value names a folder, so there is no command line to resolve.
+        """Report each Startup value naming another folder; a folder runs no command."""
         return [
-            replace(finding, command="")
-            for finding in super().run()
-            if _is_redirect(finding)
+            self.make_finding(
+                path=hit.path, value=hit.value, access=hit.access, command=""
+            )
+            for hit in read_targets(self.definition.targets, self.context)
+            if _is_redirect(hit)
         ]

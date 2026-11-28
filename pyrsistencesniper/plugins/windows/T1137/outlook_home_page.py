@@ -1,4 +1,4 @@
-"""Detect Outlook folder Home Page URL persistence (T1137.004)."""
+"""Outlook folder home pages: the URL each WebView folder key opens in Outlook."""
 
 from __future__ import annotations
 

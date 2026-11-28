@@ -4,22 +4,17 @@ from __future__ import annotations
 
 from pyrsistencesniper.core.reference import fetch_json, load_names, store_names
 
-GTFOBINS_URL = "https://gtfobins.org/api.json"
-
 _CACHE_NAME = "gtfobins.json"
 
 
 def download_gtfobins() -> str:
-    """Download the GTFOBins names into the user cache and say what was stored."""
-    payload = fetch_json(GTFOBINS_URL)
+    """Cache the downloaded GTFOBins names, case kept, and say what was stored."""
+    payload = fetch_json("https://gtfobins.org/api.json")
     executables = payload.get("executables") if isinstance(payload, dict) else None
     if not isinstance(executables, dict):
         raise ValueError("Unexpected GTFOBins payload: no 'executables' object")
 
-    # Linux file names are case-sensitive, so R and r stay two names.
-    names = {
-        name.strip() for name in executables if isinstance(name, str) and name.strip()
-    }
+    names = {name.strip() for name in executables} - {""}
     if not names:
         raise ValueError("GTFOBins payload named no executable")
 

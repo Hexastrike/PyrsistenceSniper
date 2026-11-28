@@ -7,17 +7,7 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
-_SESSION_MANAGER_KEY = r"Control\Session Manager"
-_SEARCH_ORDER_FLAGS = ("SafeDllSearchMode", "CWDIllegalInDllSearch")
 _FLAG_CLEARED = 0
-
-
-# Both flags are documented as DWORD values, and only zero weakens the search
-# order. Another number hardens it and a value of another type does not set
-# the flag, so neither is reported.
-def _is_cleared(flag: object) -> bool:
-    """Report whether a search-order flag holds the zero that weakens the search."""
-    return isinstance(flag, int) and flag == _FLAG_CLEARED
 
 
 @register_plugin
@@ -72,7 +62,7 @@ class ExcludeFromKnownDlls(WindowsPlugin):
 
 @register_plugin
 class DllSearchMode(WindowsPlugin):
-    """Reports SafeDllSearchMode and CWDIllegalInDllSearch when either is set to 0."""
+    """Reports each of SafeDllSearchMode and CWDIllegalInDllSearch that is set to 0."""
 
     definition = CheckDefinition(
         id="dll_search_mode",
@@ -91,18 +81,18 @@ class DllSearchMode(WindowsPlugin):
     )
 
     def run(self) -> list[Finding]:
-        """Report each search-order flag the Session Manager key sets to zero."""
-        session_manager = self.context.control_set_key(_SESSION_MANAGER_KEY)
+        """Report each search-order flag whose Session Manager value is the number 0."""
+        session_manager = self.context.control_set_key(r"Control\Session Manager")
         if session_manager is None:
             return []
         return [
             self.make_finding(
                 path=self.context.control_set_path(
-                    f"{_SESSION_MANAGER_KEY}\\{flag_name}"
+                    rf"Control\Session Manager\{flag_name}"
                 ),
                 value=str(_FLAG_CLEARED),
                 access=AccessLevel.SYSTEM,
             )
-            for flag_name in _SEARCH_ORDER_FLAGS
-            if _is_cleared(session_manager.get(flag_name))
+            for flag_name in ("SafeDllSearchMode", "CWDIllegalInDllSearch")
+            if session_manager.get(flag_name) == _FLAG_CLEARED
         ]

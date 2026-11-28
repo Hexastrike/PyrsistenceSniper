@@ -3,140 +3,203 @@
 from __future__ import annotations
 
 import codecs
+import functools
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import PureWindowsPath
 
 from pyrsistencesniper.core.filesystem import read_bounded
 from pyrsistencesniper.core.ledger import record_artifact_failure
 from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
+from pyrsistencesniper.windows.paths import ascii_lower
 
-_GP_DIRECTORY = r"Windows\System32\GroupPolicy"
-_GP_USERS_DIRECTORY = r"Windows\System32\GroupPolicyUsers"
+_GROUP_POLICY_DIRECTORY = "Windows\\System32\\GroupPolicy"
+_GROUP_POLICY_USERS_DIRECTORY = "Windows\\System32\\GroupPolicyUsers"
+_INI_FILES: tuple[tuple[str, str], ...] = (
+    ("scripts.ini", ""),
+    ("psscripts.ini", " (PowerShell)"),
+)
 
 _MAX_INI_BYTES = 1 << 20
-# A section name is repeated in every description, and an image sets its length.
-_MAX_SECTION_CHARS = 64
-
-_USER_SCRIPT_FILES: tuple[tuple[str, str, AccessLevel], ...] = (
-    (r"User\Scripts\scripts.ini", "User", AccessLevel.USER),
-    (r"User\Scripts\psscripts.ini", "User (PowerShell)", AccessLevel.USER),
-)
-
-_SCRIPT_FILES: tuple[tuple[str, str, AccessLevel], ...] = (
-    (r"Machine\Scripts\scripts.ini", "Machine", AccessLevel.SYSTEM),
-    (r"Machine\Scripts\psscripts.ini", "Machine (PowerShell)", AccessLevel.SYSTEM),
-    *_USER_SCRIPT_FILES,
-)
-
-_SECTION_PATTERN = re.compile(r"^\[(?P<name>[^\]]*)\]")
-_COMMENT_PREFIXES: tuple[str, ...] = (";", "#")
-_COMMAND_KEY = "cmdline"
-_PARAMETERS_KEY = "parameters"
+_ANSI_CHARACTERS = {
+    byte: bytes([byte]).decode("cp1252", errors="ignore") or chr(byte)
+    for byte in range(256)
+}
+_ANSI_UNIT_BYTES = 1
+_UTF16_UNIT_BYTES = 2
+_PROFILE_LENGTH_WRAP_BYTES = 1 << 16
+_PROFILE_BLANKS = "".join(chr(code) for code in range(ord(" ") + 1))
+_GPSCRIPT_BUFFER_UNITS = 780
+_MAX_GPSCRIPT_VALUE_UNITS = _GPSCRIPT_BUFFER_UNITS - len("\x00")
 
 
-# No branch can raise: the bytes come from the image, and a decode error would
-# cost the findings of every other file. A UTF-16 file without a byte order
-# mark is read little-endian, as Windows writes it, whatever the host's order.
-def _decode_ini_text(raw_bytes: bytes) -> str:
-    """Decode INI bytes the way Windows' own profile parser tolerates them."""
-    if raw_bytes.startswith(codecs.BOM_UTF8):
-        return raw_bytes.decode("utf-8-sig", errors="replace")
-    if raw_bytes.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return raw_bytes.decode("utf-16", errors="replace")
-    if b"\x00" in raw_bytes:
-        return raw_bytes.decode("utf-16-le", errors="replace")
-    try:
-        return raw_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw_bytes.decode("cp1252", errors="replace")
+@dataclass(frozen=True, slots=True)
+class _PolicyHalf:
+    """The machine or user half of a policy: its folder name, access and sections."""
+
+    name: str
+    access: AccessLevel
+    sections: tuple[str, ...]
 
 
-def _parse_ini_text(text: str) -> tuple[dict[str, list[tuple[str, str]]], int]:
-    """Split INI text into per-section pairs, counting the lines that hold none."""
-    sections: dict[str, list[tuple[str, str]]] = {}
-    unreadable_lines = 0
-    current_section: list[tuple[str, str]] | None = None
+_MACHINE_HALF = _PolicyHalf("Machine", AccessLevel.SYSTEM, ("Startup", "Shutdown"))
+_USER_HALF = _PolicyHalf("User", AccessLevel.USER, ("Logon", "Logoff"))
 
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith(_COMMENT_PREFIXES):
+
+@dataclass(frozen=True, slots=True)
+class _Reading:
+    """A decoded INI file and the file bytes each of its UTF-16 units stands for."""
+
+    text: str
+    unit_bytes: int
+
+
+def _first_units(text: str, count: int) -> str:
+    """Return the part of a text that its first count UTF-16 units hold."""
+    head = text[:count].encode("utf-16-le")[: count * _UTF16_UNIT_BYTES]
+    return head.decode("utf-16-le", errors="replace")
+
+
+def _wrapped(text: str, unit_bytes: int) -> str:
+    """Cut a name or value to its byte length mod 65536, as the profile API does."""
+    byte_length = len(text.encode("utf-16-le")) // _UTF16_UNIT_BYTES * unit_bytes
+    if byte_length < _PROFILE_LENGTH_WRAP_BYTES:
+        return text
+    return _first_units(text, byte_length % _PROFILE_LENGTH_WRAP_BYTES // unit_bytes)
+
+
+def _readings(raw_bytes: bytes) -> list[_Reading]:
+    """Return the ANSI and, at an even size, UTF-16LE texts IsTextUnicode picks from."""
+    ansi_text = raw_bytes.decode("latin-1").translate(_ANSI_CHARACTERS)
+    readings = [_Reading(ansi_text, _ANSI_UNIT_BYTES)]
+    if len(raw_bytes) % _UTF16_UNIT_BYTES == 0:
+        utf16_bytes = raw_bytes.removeprefix(codecs.BOM_UTF16_LE)
+        utf16_text = utf16_bytes.decode("utf-16-le", errors="replace")
+        readings.append(_Reading(utf16_text, _UTF16_UNIT_BYTES))
+    return readings
+
+
+def _section_name(header: str, unit_bytes: int) -> str:
+    """Return the name a header opens up to its first ], trimmed, wrapped and folded."""
+    name = header.removeprefix("[").partition("]")[0]
+    return ascii_lower(_wrapped(name.strip(_PROFILE_BLANKS), unit_bytes))
+
+
+def _profile_value(text: str, unit_bytes: int) -> str:
+    """Wrap the text after an =, then drop leading blanks and one pair of quotes."""
+    value = _wrapped(text, unit_bytes).lstrip(_PROFILE_BLANKS)
+    if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def _profile_sections(reading: _Reading) -> dict[str, dict[str, str]]:
+    """Map the first section of each name to the first value of each of its keys."""
+    sections: dict[str, dict[str, str]] = {}
+    keys: dict[str, str] | None = None
+    for raw_line in re.split(r"[\r\n]", reading.text):
+        line = raw_line.strip(_PROFILE_BLANKS)
+        if not line or line.startswith(";"):
             continue
-        section_match = _SECTION_PATTERN.match(line)
-        if section_match is not None:
-            current_section = sections.setdefault(
-                section_match.group("name").strip(), []
+        if line.startswith("["):
+            name = _section_name(line, reading.unit_bytes)
+            keys = None if name in sections else sections.setdefault(name, {})
+            continue
+        key, separator, value = line.partition("=")
+        if keys is not None and separator:
+            key_name = ascii_lower(
+                _wrapped(key.rstrip(_PROFILE_BLANKS), reading.unit_bytes)
             )
-            continue
-        key_name, separator, raw_value = line.partition("=")
-        if not separator or not key_name.strip() or current_section is None:
-            unreadable_lines += 1
-            continue
-        current_section.append((key_name.strip(), raw_value.strip()))
-
-    return sections, unreadable_lines
+            keys.setdefault(key_name, _profile_value(value, reading.unit_bytes))
+    return sections
 
 
-def _script_commands(section_items: list[tuple[str, str]]) -> list[str]:
-    """Return each CmdLine of a section joined with the Parameters of its index."""
-    values: dict[str, str] = {}
-    for key_name, value in section_items:
-        values.setdefault(key_name.lower(), value)
+def _gpscript_value(keys: dict[str, str], key: str) -> str:
+    """Return a value as gpscript.dll reads it into its buffer, ending at a NUL."""
+    value = _first_units(keys.get(ascii_lower(key), ""), _MAX_GPSCRIPT_VALUE_UNITS)
+    return value.partition("\x00")[0]
 
-    commands: list[str] = []
-    for key_name, command_line in section_items:
-        key_lower = key_name.lower()
-        if not key_lower.endswith(_COMMAND_KEY) or not command_line:
-            continue
-        index = key_lower.removesuffix(_COMMAND_KEY)
-        parameters = values.get(f"{index}{_PARAMETERS_KEY}", "")
-        commands.append(f"{command_line} {parameters}" if parameters else command_line)
-    return commands
+
+def _section_scripts(keys: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """Yield each script and its parameters by index, up to the first empty CmdLine."""
+    index = 0
+    while script := _gpscript_value(keys, f"{index}CmdLine"):
+        yield script, _gpscript_value(keys, f"{index}Parameters")
+        index += 1
+
+
+def _ini_scripts(
+    raw_bytes: bytes, section_names: tuple[str, ...]
+) -> Iterator[tuple[str, str, str]]:
+    """Yield the section, script and parameters of each entry either reading holds."""
+    for reading in _readings(raw_bytes):
+        sections = _profile_sections(reading)
+        for name in section_names:
+            for script, parameters in _section_scripts(
+                sections.get(ascii_lower(name), {})
+            ):
+                yield name, script, parameters
 
 
 @register_plugin
 class GpScripts(WindowsPlugin):
-    """Reports every CmdLine the local Group Policy script INI files register."""
+    """Reports each script the local Group Policy script INI files make Windows run."""
 
     definition = CheckDefinition(
         id="gp_scripts",
         technique="Group Policy Scripts",
         mitre_id="T1037.001",
         description=(
-            "Group Policy scripts.ini and psscripts.ini define startup/shutdown and "
-            "logon/logoff scripts, so a CmdLine entry runs at boot or at logon."
+            "Windows runs each CmdLine entry of a Group Policy scripts.ini or "
+            "psscripts.ini at the event its section names: startup, shutdown, "
+            "logon or logoff."
         ),
     )
 
     def run(self) -> list[Finding]:
-        """Report the scripts of the machine GPO and of each per-user local GPO."""
+        """Report the scripts of the local policy and of each account's local policy."""
+        findings = self._policy_findings(
+            _GROUP_POLICY_DIRECTORY, (_MACHINE_HALF, _USER_HALF)
+        )
+        for account in self._local_policy_accounts():
+            findings.extend(
+                self._policy_findings(
+                    f"{_GROUP_POLICY_USERS_DIRECTORY}\\{account}",
+                    (_USER_HALF,),
+                    f", local GPO for {account}",
+                )
+            )
+        return findings
+
+    def _local_policy_accounts(self) -> list[str]:
+        """Return the account each GroupPolicyUsers folder is named after."""
+        folder = self.filesystem.resolve(_GROUP_POLICY_USERS_DIRECTORY)
+        if folder is None:
+            return []
+        return [entry.name for entry in self.filesystem.directories(folder)]
+
+    def _policy_findings(
+        self, directory: str, halves: tuple[_PolicyHalf, ...], scope_suffix: str = ""
+    ) -> list[Finding]:
+        """Report the scripts in both INI files of each half of one policy."""
         return [
             finding
-            for ini_path, scope_label, access in self._ini_files()
-            for finding in self._ini_findings(ini_path, scope_label, access)
+            for half in halves
+            for file_name, kind_suffix in _INI_FILES
+            for finding in self._ini_findings(
+                f"{directory}\\{half.name}\\Scripts\\{file_name}",
+                f"{half.name}{kind_suffix}{scope_suffix}",
+                half,
+            )
         ]
 
-    def _ini_files(self) -> Iterator[tuple[str, str, AccessLevel]]:
-        """Yield the image path, scope label and access of each script INI file."""
-        for relative_path, scope_label, access in _SCRIPT_FILES:
-            yield f"{_GP_DIRECTORY}\\{relative_path}", scope_label, access
-        users_directory = self.filesystem.resolve(_GP_USERS_DIRECTORY)
-        if users_directory is None:
-            return
-        for account_directory in self.filesystem.directories(users_directory):
-            account = account_directory.name
-            for relative_path, scope_label, access in _USER_SCRIPT_FILES:
-                yield (
-                    f"{_GP_USERS_DIRECTORY}\\{account}\\{relative_path}",
-                    f"{scope_label}, local GPO for {account}",
-                    access,
-                )
-
     def _ini_findings(
-        self, ini_path: str, scope_label: str, access: AccessLevel
+        self, ini_path: str, scope: str, half: _PolicyHalf
     ) -> list[Finding]:
-        """Report every script one Group Policy INI file registers, by section."""
+        """Report every script one Group Policy INI file makes Windows run."""
         host_path = self.filesystem.resolve(ini_path)
         if host_path is None:
             return []
@@ -145,24 +208,25 @@ class GpScripts(WindowsPlugin):
         except (OSError, ValueError) as error:
             record_artifact_failure(self.definition.id, ini_path, error)
             return []
-
-        sections, unreadable_lines = _parse_ini_text(_decode_ini_text(raw_bytes))
-        if unreadable_lines:
-            record_artifact_failure(
-                self.definition.id,
-                ini_path,
-                f"{unreadable_lines} line(s) held no key=value pair and were not read",
-            )
+        stored_script = functools.cache(self._stored_script)
         return [
             self.make_finding(
                 path=ini_path,
-                value=command,
-                access=access,
+                value=f"{script} {parameters}" if parameters else script,
+                access=half.access,
                 description=(
-                    f"{self.definition.description} (scope: {scope_label}; "
-                    f"section: [{section[:_MAX_SECTION_CHARS]}])"
+                    f"{self.definition.description} "
+                    f"(scope: {scope}; section: [{section}])"
                 ),
+                resolve_target=stored_script(ini_path, section, script),
             )
-            for section, section_items in sections.items()
-            for command in _script_commands(section_items)
+            for section, script, parameters in _ini_scripts(raw_bytes, half.sections)
         ]
+
+    def _stored_script(self, ini_path: str, section: str, script: str) -> str:
+        """Return a relative script's path in its section's folder when it is there."""
+        script_path = PureWindowsPath(script)
+        if script_path.anchor:
+            return ""
+        stored = str(PureWindowsPath(ini_path).parent / section / script_path)
+        return stored if self.filesystem.exists(stored) else ""

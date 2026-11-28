@@ -7,9 +7,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 from pyrsistencesniper.core.models import AccessLevel, Finding, Severity
-from pyrsistencesniper.core.profile import DetectionProfile
 from pyrsistencesniper.plugins.windows.T1547.run_keys import RunKeys
-from pyrsistencesniper.windows.context import WINDOWS
+from pyrsistencesniper.windows.registry import RegistryNode
 
 from .conftest import (
     make_node,
@@ -22,44 +21,30 @@ from .conftest import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from pyrsistencesniper.core.models import Finding
-
-_CURRENT_VERSION = r"Microsoft\Windows\CurrentVersion"
-_HKLM_RUN_KEY = rf"{_CURRENT_VERSION}\Run"
-_HKLM_RUNONCEEX_KEY = rf"{_CURRENT_VERSION}\RunOnceEx"
-_HKCU_RUN_KEY = rf"SOFTWARE\{_CURRENT_VERSION}\Run"
-_HKCU_RUNONCEEX_KEY = rf"SOFTWARE\{_CURRENT_VERSION}\RunOnceEx"
-_DECOY_KEY = r"Decoy\Path\No\Check\Declares"
+_MACHINE_RUN_KEY = r"Microsoft\Windows\CurrentVersion\Run"
+_MACHINE_RUN_ONCE_EX_KEY = r"Microsoft\Windows\CurrentVersion\RunOnceEx"
+_USER_RUN_KEY = rf"SOFTWARE\{_MACHINE_RUN_KEY}"
+_SECTION = "0001"
 _EVIL_COMMAND = r"C:\Users\alice\AppData\Roaming\evil.exe"
-_ONEDRIVE_COMMAND = (
-    r'"C:\Users\alice\AppData\Local\Microsoft\OneDrive\OneDrive.exe" /background'
-)
 _SECTION_COMMAND = r"C:\ProgramData\evil.dll|Install"
-_SECTION_DEPEND_DLL = r"C:\ProgramData\loader.dll"
-_SECTION_CAPTION = "Installing Windows updates..."
-_EDGE_WEBVIEW_COMMAND = (
-    r'"C:\Program Files (x86)\Microsoft\EdgeWebView\Application'
-    r'\151.0.4129.107\Installer\setup.exe" --uninstall'
-)
 
 _FLAT_MACHINE_KEYS = (
-    rf"{_CURRENT_VERSION}\Run",
-    rf"{_CURRENT_VERSION}\RunOnce",
-    rf"{_CURRENT_VERSION}\Policies\Explorer\Run",
-    rf"Wow6432Node\{_CURRENT_VERSION}\Run",
-    rf"Wow6432Node\{_CURRENT_VERSION}\RunOnce",
+    _MACHINE_RUN_KEY,
+    r"Microsoft\Windows\CurrentVersion\RunOnce",
+    r"Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+    r"Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
+    r"Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
 )
 _SECTION_MACHINE_KEYS = (
-    rf"{_CURRENT_VERSION}\RunEx",
-    rf"{_CURRENT_VERSION}\RunOnceEx",
-    rf"Wow6432Node\{_CURRENT_VERSION}\RunOnceEx",
+    _MACHINE_RUN_ONCE_EX_KEY,
+    r"Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnceEx",
 )
-_SHIPPED_POLICY = DetectionProfile.load(WINDOWS.default_profile).policy_for("run_keys")
+_SHIPPED_POLICY = shipped_profile().policy_for("run_keys")
 
 
-def _section_node(values: dict[str, object], section: str = "0001") -> object:
-    """Build a RunOnceEx key holding one ordered section subkey with those values."""
-    return make_node(children={section: make_node(name=section, values=values)})
+def _section_node(values: dict[str, object]) -> RegistryNode:
+    """Build a key holding one ordered section subkey with those values."""
+    return make_node(children={_SECTION: make_node(name=_SECTION, values=values)})
 
 
 def _signed_by_microsoft(finding: Finding) -> Finding:
@@ -81,25 +66,54 @@ def test_value_of_a_flat_machine_key_is_reported(key_path: str, tmp_path: Path) 
     assert findings[0].access_gained is AccessLevel.SYSTEM
 
 
+def test_description_names_every_key_the_check_reads(tmp_path: Path) -> None:
+    """Each row names the four keys whose listed programs start at user logon."""
+    plugin = make_plugin(RunKeys, tmp_path)
+    setup_keys(plugin, {_MACHINE_RUN_KEY: make_node(values={"EvilApp": _EVIL_COMMAND})})
+
+    assert [finding.description for finding in plugin.run()] == [
+        "The Run, RunOnce and RunOnceEx keys and the Policies\\Explorer\\Run key "
+        "start the programs they list at user logon."
+    ]
+
+
+def test_section_command_of_a_run_ex_key_yields_no_row(tmp_path: Path) -> None:
+    """Windows starts nothing from a RunEx key, so its sections are left out."""
+    plugin = make_plugin(RunKeys, tmp_path, user_profiles=make_user_profiles("alice"))
+    setup_keys(
+        plugin,
+        {
+            r"Microsoft\Windows\CurrentVersion\RunEx": _section_node(
+                {"1": _SECTION_COMMAND}
+            ),
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunEx": _section_node(
+                {"1": _SECTION_COMMAND}
+            ),
+        },
+    )
+
+    assert plugin.run() == []
+
+
 @pytest.mark.parametrize("key_path", _SECTION_MACHINE_KEYS)
 def test_section_command_of_a_machine_key_is_reported(
     key_path: str, tmp_path: Path
 ) -> None:
-    """RunEx and RunOnceEx commands live one level down, in ordered section subkeys."""
+    """RunOnceEx commands live one level down, in ordered section subkeys."""
     plugin = make_plugin(RunKeys, tmp_path)
     setup_keys(plugin, {key_path: _section_node({"1": _SECTION_COMMAND})})
 
     findings = plugin.run()
 
     assert [(finding.path, finding.value) for finding in findings] == [
-        (rf"HKLM\SOFTWARE\{key_path}\0001\1", _SECTION_COMMAND)
+        (rf"HKLM\SOFTWARE\{key_path}\{_SECTION}\1", _SECTION_COMMAND)
     ]
     assert findings[0].access_gained is AccessLevel.SYSTEM
     assert _SHIPPED_POLICY.classify(findings[0]) is Severity.MEDIUM
 
 
 @pytest.mark.parametrize("key_path", _SECTION_MACHINE_KEYS)
-def test_title_and_flags_of_a_section_key_are_not_reported(
+def test_title_and_flags_of_a_section_key_yield_no_row(
     key_path: str, tmp_path: Path
 ) -> None:
     """The values of the key itself configure a progress dialog and run nothing."""
@@ -111,30 +125,33 @@ def test_title_and_flags_of_a_section_key_are_not_reported(
     assert plugin.run() == []
 
 
-def test_hkcu_run_value_is_reported(tmp_path: Path) -> None:
+def test_user_run_value_is_reported(tmp_path: Path) -> None:
     """A malicious per-user Run value fires as a USER finding naming its profile."""
     plugin = make_plugin(RunKeys, tmp_path, user_profiles=make_user_profiles("alice"))
-    setup_keys(plugin, {_HKCU_RUN_KEY: make_node(values={"EvilApp": _EVIL_COMMAND})})
+    setup_keys(plugin, {_USER_RUN_KEY: make_node(values={"EvilApp": _EVIL_COMMAND})})
 
     findings = plugin.run()
 
     assert [(finding.path, finding.value) for finding in findings] == [
-        (rf"HKU\alice\{_HKCU_RUN_KEY}\EvilApp", _EVIL_COMMAND)
+        (rf"HKU\alice\{_USER_RUN_KEY}\EvilApp", _EVIL_COMMAND)
     ]
     assert findings[0].access_gained is AccessLevel.USER
     assert _SHIPPED_POLICY.classify(findings[0]) is Severity.MEDIUM
 
 
-def test_hkcu_onedrive_stays_quiet(tmp_path: Path) -> None:
+def test_user_onedrive_autostart_stays_quiet(tmp_path: Path) -> None:
     """The OneDrive auto-start every real profile carries stays below MEDIUM."""
+    onedrive_command = (
+        r'"C:\Users\alice\AppData\Local\Microsoft\OneDrive\OneDrive.exe" /background'
+    )
     plugin = make_plugin(RunKeys, tmp_path, user_profiles=make_user_profiles("alice"))
     setup_keys(
-        plugin, {_HKCU_RUN_KEY: make_node(values={"OneDrive": _ONEDRIVE_COMMAND})}
+        plugin, {_USER_RUN_KEY: make_node(values={"OneDrive": onedrive_command})}
     )
 
     findings = plugin.run()
 
-    assert [finding.value for finding in findings] == [_ONEDRIVE_COMMAND]
+    assert [finding.value for finding in findings] == [onedrive_command]
     assert findings[0].access_gained is AccessLevel.USER
     assert _SHIPPED_POLICY.classify(_signed_by_microsoft(findings[0])) is Severity.INFO
 
@@ -142,38 +159,58 @@ def test_hkcu_onedrive_stays_quiet(tmp_path: Path) -> None:
 def test_runonceex_depend_dll_is_reported(tmp_path: Path) -> None:
     """The Depend subkey a section loads DLLs from is descended into as well."""
     plugin = make_plugin(RunKeys, tmp_path)
-    depend = make_node(name="Depend", values={"1": _SECTION_DEPEND_DLL})
+    depend = make_node(name="Depend", values={"1": r"C:\ProgramData\loader.dll"})
     section = make_node(
-        name="0001", values={"1": _SECTION_COMMAND}, children={"Depend": depend}
+        name=_SECTION, values={"1": _SECTION_COMMAND}, children={"Depend": depend}
     )
-    setup_keys(plugin, {_HKLM_RUNONCEEX_KEY: make_node(children={"0001": section})})
+    setup_keys(
+        plugin, {_MACHINE_RUN_ONCE_EX_KEY: make_node(children={_SECTION: section})}
+    )
 
     findings = plugin.run()
 
     assert [(finding.path, finding.value) for finding in findings] == [
-        (rf"HKLM\SOFTWARE\{_HKLM_RUNONCEEX_KEY}\0001\1", _SECTION_COMMAND),
-        (rf"HKLM\SOFTWARE\{_HKLM_RUNONCEEX_KEY}\0001\Depend\1", _SECTION_DEPEND_DLL),
+        (rf"HKLM\SOFTWARE\{_MACHINE_RUN_ONCE_EX_KEY}\{_SECTION}\1", _SECTION_COMMAND),
+        (
+            rf"HKLM\SOFTWARE\{_MACHINE_RUN_ONCE_EX_KEY}\{_SECTION}\Depend\1",
+            r"C:\ProgramData\loader.dll",
+        ),
     ]
 
 
-def test_hkcu_runonceex_section_command_is_reported(tmp_path: Path) -> None:
+def test_user_runonceex_section_command_is_reported(tmp_path: Path) -> None:
     """A per-user RunOnceEx section fires as a USER finding naming its profile."""
     plugin = make_plugin(RunKeys, tmp_path, user_profiles=make_user_profiles("alice"))
-    setup_keys(plugin, {_HKCU_RUNONCEEX_KEY: _section_node({"1": _SECTION_COMMAND})})
+    setup_keys(
+        plugin,
+        {
+            rf"SOFTWARE\{_MACHINE_RUN_ONCE_EX_KEY}": _section_node(
+                {"1": _SECTION_COMMAND}
+            )
+        },
+    )
 
     findings = plugin.run()
 
     assert [(finding.path, finding.value) for finding in findings] == [
-        (rf"HKU\alice\{_HKCU_RUNONCEEX_KEY}\0001\1", _SECTION_COMMAND)
+        (
+            rf"HKU\alice\SOFTWARE\{_MACHINE_RUN_ONCE_EX_KEY}\{_SECTION}\1",
+            _SECTION_COMMAND,
+        )
     ]
     assert findings[0].access_gained is AccessLevel.USER
 
 
-def test_section_caption_stays_quiet(tmp_path: Path) -> None:
-    """A section's unnamed default is its progress caption, which is never run."""
+def test_section_caption_yields_no_row(tmp_path: Path) -> None:
+    """A section's unnamed default is its progress caption, which runs nothing."""
     plugin = make_plugin(RunKeys, tmp_path)
     setup_keys(
-        plugin, {_HKLM_RUNONCEEX_KEY: _section_node({"(Default)": _SECTION_CAPTION})}
+        plugin,
+        {
+            _MACHINE_RUN_ONCE_EX_KEY: _section_node(
+                {"(Default)": "Installing Windows updates..."}
+            )
+        },
     )
 
     assert plugin.run() == []
@@ -181,36 +218,41 @@ def test_section_caption_stays_quiet(tmp_path: Path) -> None:
 
 def test_shipped_allow_rule_covers_a_section_command(tmp_path: Path) -> None:
     """A benign signed installer command in a section is suppressed as elsewhere."""
+    edge_webview_command = (
+        r'"C:\Program Files (x86)\Microsoft\EdgeWebView\Application'
+        r'\151.0.4129.107\Installer\setup.exe" --uninstall'
+    )
     plugin = make_plugin(RunKeys, tmp_path)
     setup_keys(
-        plugin, {_HKLM_RUNONCEEX_KEY: _section_node({"1": _EDGE_WEBVIEW_COMMAND})}
+        plugin,
+        {_MACHINE_RUN_ONCE_EX_KEY: _section_node({"1": edge_webview_command})},
     )
 
     findings = plugin.run()
 
-    assert [finding.value for finding in findings] == [_EDGE_WEBVIEW_COMMAND]
+    assert [finding.value for finding in findings] == [edge_webview_command]
     assert _SHIPPED_POLICY.classify(_signed_by_microsoft(findings[0])) is Severity.INFO
 
 
-def test_subkeys_of_a_flat_run_key_are_not_descended(tmp_path: Path) -> None:
-    """Windows never executes a subkey of Run, so nothing below it is a finding."""
+def test_subkeys_of_a_flat_run_key_are_left_out(tmp_path: Path) -> None:
+    """A flat Run key runs its own values, so its subkeys yield no row."""
     plugin = make_plugin(RunKeys, tmp_path)
-    setup_keys(plugin, {_HKLM_RUN_KEY: _section_node({"1": _SECTION_COMMAND})})
+    setup_keys(plugin, {_MACHINE_RUN_KEY: _section_node({"1": _SECTION_COMMAND})})
 
     assert plugin.run() == []
 
 
-def test_undeclared_key_is_not_read(tmp_path: Path) -> None:
+def test_undeclared_key_yields_no_row(tmp_path: Path) -> None:
     """A hive answering only an undeclared key yields nothing, pinning the reads."""
     plugin = make_plugin(RunKeys, tmp_path, user_profiles=make_user_profiles("alice"))
-    setup_keys(plugin, {_DECOY_KEY: make_node(values={"EvilApp": _EVIL_COMMAND})})
+    setup_keys(
+        plugin,
+        {r"Decoy\Path\No\Check\Declares": make_node(values={"EvilApp": _EVIL_COMMAND})},
+    )
 
     assert plugin.run() == []
 
 
-# wab.exe is itself on the LOLBin list. The rule names the product directory,
-# so the default is quiet although it is a LOLBin, and a payload of the same
-# name anywhere else is not.
 @pytest.mark.parametrize(
     ("value", "signer", "expected"),
     [
@@ -234,13 +276,13 @@ def test_undeclared_key_is_not_read(tmp_path: Path) -> None:
 def test_shipped_profile_allows_the_windows_mail_default_though_it_is_a_lolbin(
     value: str, signer: str, expected: Severity
 ) -> None:
-    """A shipped rule still fires for a default that is on the LOLBin list."""
+    """The Windows Mail rule allows the LOLBin wab.exe in its product folder alone."""
     finding = Finding(
-        path=r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\WindowsMail",
+        path=rf"HKLM\SOFTWARE\{_MACHINE_RUN_KEY}\WindowsMail",
         value=value,
         check_id="run_keys",
         signer=signer,
         is_lolbin=True,
     )
 
-    assert shipped_profile().policy_for("run_keys").classify(finding) is expected
+    assert _SHIPPED_POLICY.classify(finding) is expected

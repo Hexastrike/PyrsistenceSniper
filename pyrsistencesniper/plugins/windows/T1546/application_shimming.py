@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import dataclasses
-
 from pyrsistencesniper.core.models import CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
-from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
+from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget, read_targets
 from pyrsistencesniper.windows.paths import expand_env_vars
 from pyrsistencesniper.windows.registry import registry_value_to_str
 
-_APPCOMPAT = r"Microsoft\Windows NT\CurrentVersion\AppCompatFlags"
-_INSTALLED_SDB = rf"{_APPCOMPAT}\InstalledSDB"
-_DATABASE_PATH = "DatabasePath"
-_SDB_SUFFIX = ".sdb"
+_APPCOMPAT_FLAGS_KEY = r"Microsoft\Windows NT\CurrentVersion\AppCompatFlags"
+_INSTALLED_SDB_KEY = rf"{_APPCOMPAT_FLAGS_KEY}\InstalledSDB"
+_DATABASE_PATH_VALUE = "DatabasePath"
+_DATABASE_EXTENSION = ".sdb"
 
 
 @register_plugin
@@ -33,8 +31,8 @@ class InstalledSdb(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=rf"SOFTWARE\{_INSTALLED_SDB}",
-                values=_DATABASE_PATH,
+                path=rf"SOFTWARE\{_INSTALLED_SDB_KEY}",
+                values=_DATABASE_PATH_VALUE,
                 scope=HiveScope.HKLM,
                 recurse=True,
             ),
@@ -52,12 +50,12 @@ class ShimCustom(WindowsPlugin):
         mitre_id="T1546.011",
         description=(
             "AppCompatFlags\\Custom binds an executable name to one or more custom "
-            "shim databases. Each value name is the .sdb that runs when that "
+            "shim databases. Each value name is a .sdb whose shims apply when that "
             "executable starts, so this key names what a custom shim targets."
         ),
         targets=(
             RegistryTarget(
-                path=rf"SOFTWARE\{_APPCOMPAT}\Custom",
+                path=rf"SOFTWARE\{_APPCOMPAT_FLAGS_KEY}\Custom",
                 scope=HiveScope.HKLM,
                 recurse=True,
                 report_names=True,
@@ -65,26 +63,27 @@ class ShimCustom(WindowsPlugin):
         ),
     )
 
-    # The binding names a database and runs nothing itself, so the file columns
-    # describe the database InstalledSDB registers and never the shimmed program.
     def run(self) -> list[Finding]:
-        """Report every database bound to an executable, with its file to inspect."""
+        """Report each bound database with the .sdb InstalledSDB registers for it."""
         return [
-            dataclasses.replace(
-                finding, command="", resolve_target=self._database_file(finding.value)
+            self.make_finding(
+                path=hit.path,
+                value=hit.value,
+                access=hit.access,
+                command="",
+                resolve_target=self._database_file(hit.value),
             )
-            for finding in super().run()
-            if finding.value.lower().endswith(_SDB_SUFFIX)
+            for hit in read_targets(self.definition.targets, self.context)
+            if hit.value.lower().endswith(_DATABASE_EXTENSION)
         ]
 
     def _database_file(self, binding: str) -> str:
         """Return the file InstalledSDB registers for a bound database, if any."""
-        database_id = binding[: -len(_SDB_SUFFIX)]
+        database_id = binding[: -len(_DATABASE_EXTENSION)]
         installed = self.context.machine_key(
-            "SOFTWARE", rf"{_INSTALLED_SDB}\{database_id}"
+            "SOFTWARE", rf"{_INSTALLED_SDB_KEY}\{database_id}"
         )
         if installed is None:
             return ""
-        return expand_env_vars(
-            registry_value_to_str(installed.get(_DATABASE_PATH)) or ""
-        )
+        database_path = registry_value_to_str(installed.get(_DATABASE_PATH_VALUE))
+        return expand_env_vars(database_path or "")

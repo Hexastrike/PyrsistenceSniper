@@ -19,7 +19,7 @@ class AccessLevel(enum.Enum):
 
 
 class SourceStatus(enum.Enum):
-    """Outcome of an attempt to read one evidence source."""
+    """What became of a source: opened, repaired, failed to open, unread or absent."""
 
     OPENED = "OPENED"
     REPAIRED = "REPAIRED"
@@ -36,10 +36,9 @@ class SourceRecord:
     status: SourceStatus
     owner: str = ""
     path: str = ""
-    # Whether checks depend on this source, so that its absence costs coverage
     essential: bool = False
     error: str = ""
-    # What a reader must know when this source was expected and not read
+    # What a report tells the reader when this source is lost
     loss: str = ""
     # A condition that weakens findings from a source that was read, and why
     caveat: str = ""
@@ -47,9 +46,7 @@ class SourceRecord:
 
     @property
     def loses_coverage(self) -> bool:
-        """Report whether this source's state removed checks from the scan."""
-        # Many sources are absent from most collections by design, so a missing
-        # one costs nothing unless the platform marked it essential.
+        """Report whether this source's state cost the scan coverage."""
         if self.status is SourceStatus.OPEN_FAILED:
             return True
         return self.status is SourceStatus.NOT_COLLECTED and self.essential
@@ -67,16 +64,16 @@ class SourceRecord:
 
 @dataclass(frozen=True, slots=True)
 class CheckFailure:
-    """One check, evidence source or artifact that failed and contributed nothing."""
+    """One check, evidence source or artifact that failed in whole or in part."""
 
     check_id: str = ""
     error: str = ""
-    # The source or file that was lost, empty when the whole check produced nothing
+    # The source or artifact that failed, empty when the check itself failed
     artifact: str = ""
 
     @property
     def label(self) -> str:
-        """Name what was lost on one line, the check, the artifact, or both."""
+        """Name the failure on one line: the check, the artifact, or both."""
         if not self.artifact:
             return self.check_id
         if not self.check_id:
@@ -119,18 +116,15 @@ class TimeEvidence:
 
 @dataclass(frozen=True, slots=True)
 class FileWriteTime(TimeEvidence):
-    """Time evidence: the recorded metadata of a file inside the image."""
+    """An image file's recorded write time, weak when the file holds other entries."""
 
     path: str = ""
     weak: bool = False
 
 
-# One record serves every operating system. A column only one system can fill
-# (signer and is_builtin on Windows) stays empty or None elsewhere,
-# which a report shows as blank and a rule treats as a condition not met.
 @dataclass(frozen=True, slots=True)
 class Finding:
-    """Immutable record representing one detected persistence mechanism."""
+    """One detected persistence mechanism, a record every operating system shares."""
 
     path: str = ""
     value: str = ""
@@ -139,7 +133,6 @@ class Finding:
     description: str = ""
     access_gained: AccessLevel = AccessLevel.USER
     is_lolbin: bool | None = None
-    # The launcher the value proxies through, empty when it runs its image directly
     launcher: str = ""
     exists: bool | None = None
     sha256: str = ""
@@ -149,26 +142,35 @@ class Finding:
     hostname: str = ""
     check_id: str = ""
     references: tuple[str, ...] = ()
-    # Why the resolved target deserves a second look, empty when nothing does
     triage_notes: str = ""
     severity: Severity = Severity.MEDIUM
     last_change: str = ""
     change_source: str = ""
     change_evidence: ChangeEvidence = ChangeEvidence.NOT_RUN
-    # The command line the entry runs when the value is not it: None reads the
-    # value as the command line, an empty string says nothing is executed
+    # The command line the entry runs: None for the value itself, empty for nothing
     command: str | None = None
-    # The file resolution inspects when no command line names it
+    # The file resolution inspects, empty for the one the command line runs
     resolve_target: str = ""
-    # Evidence descriptors the timeline stage resolves
     time_evidence: tuple[TimeEvidence, ...] = ()
-    # Every candidate the timeline stage considered, for a report's detail pane
     change_candidates: tuple[str, ...] = ()
+
+    @property
+    def command_line(self) -> str:
+        """Return the line the entry runs: its command, or its value without one."""
+        return self.value if self.command is None else self.command
+
+
+@dataclass(frozen=True, slots=True)
+class Command:
+    """What a command line runs, and the launcher it runs through when it uses one."""
+
+    target: str = ""
+    launcher: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class ScanReport:
-    """Everything one scan hands a renderer: findings and what the scan lost."""
+    """What one scan hands a renderer: its findings, sources and failures."""
 
     findings: tuple[Finding, ...] = ()
     inventory: tuple[SourceRecord, ...] = ()
@@ -180,7 +182,7 @@ class ScanReport:
 
     @property
     def lost_sources(self) -> tuple[SourceRecord, ...]:
-        """Return the sources whose state removed checks from the scan."""
+        """Return the sources whose state cost the scan coverage."""
         return tuple(record for record in self.inventory if record.loses_coverage)
 
 
@@ -192,10 +194,6 @@ class MatchResult(enum.Enum):
     FULL = "FULL"
 
 
-# A PARTIAL allow match lands on LOW, below the default --min-severity of
-# medium, so the finding is filtered out of the report. That is deliberate: an
-# allow rule whose only failing condition is the signer still suppresses by
-# default, while --min-severity low brings the finding back for review.
 MATCH_TO_SEVERITY: dict[MatchResult, Severity] = {
     MatchResult.NONE: Severity.MEDIUM,
     MatchResult.PARTIAL: Severity.LOW,
@@ -214,11 +212,8 @@ class FilterRule:
     hash: str = ""
 
     def match_result(self, finding: Finding) -> MatchResult:
-        """Classify how well this rule matches the finding."""
-        # Value, path and hash are hard conditions. The signer is a soft one:
-        # failing it alone degrades the match to PARTIAL, so an unsigned but
-        # otherwise legitimate binary keeps its place on the allowlist.
-        hard = [
+        """Grade the match: PARTIAL when hard conditions hold and the signer fails."""
+        hard_conditions = [
             pattern.search(text) is not None
             for pattern, text in (
                 (self.value_matches, finding.value),
@@ -227,23 +222,22 @@ class FilterRule:
             if pattern is not None
         ]
         if self.hash:
-            hard.append(finding.sha256.lower() == self.hash.lower())
-        if not all(hard) or not (hard or self.signer):
+            hard_conditions.append(finding.sha256.lower() == self.hash.lower())
+        if not all(hard_conditions) or not (hard_conditions or self.signer):
             return MatchResult.NONE
         if self.signer.lower() in finding.signer.lower():
             return MatchResult.FULL
-        return MatchResult.PARTIAL if hard else MatchResult.NONE
+        return MatchResult.PARTIAL if hard_conditions else MatchResult.NONE
 
 
 @dataclass(frozen=True, slots=True)
 class CheckDefinition(Generic[TargetT]):
-    """Immutable specification of a persistence check's metadata and targets."""
+    """A persistence check's metadata and the targets it declares."""
 
     id: str
     technique: str
     mitre_id: str
     description: str
-    # What the platform's declarative engine reads, empty for a hand-written check
     targets: tuple[TargetT, ...] = ()
     references: tuple[str, ...] = ()
 

@@ -16,19 +16,16 @@ from .conftest import make_node, make_plugin, setup_keys
 if TYPE_CHECKING:
     from pathlib import Path
 
-_KEY_CASES: list[tuple[type, str]] = [
-    (RunServices, "RunServices"),
-    (RunServicesOnce, "RunServicesOnce"),
-]
-
 
 @pytest.mark.parametrize(
-    ("plugin_cls", "key_name"), _KEY_CASES, ids=[case[1] for case in _KEY_CASES]
+    ("plugin_cls", "key_name"),
+    [(RunServices, "RunServices"), (RunServicesOnce, "RunServicesOnce")],
+    ids=["run_services", "run_services_once"],
 )
 def test_every_value_of_the_legacy_key_is_reported(
     tmp_path: Path, plugin_cls: type, key_name: str
 ) -> None:
-    """The legacy keys are empty on a clean system, so any value is a finding."""
+    """Each legacy key is empty on a clean system, so every value is reported."""
     plugin = make_plugin(plugin_cls, tmp_path)
     setup_keys(
         plugin,
@@ -41,23 +38,32 @@ def test_every_value_of_the_legacy_key_is_reported(
 
     findings = plugin.run()
 
-    assert [(finding.path, finding.value) for finding in findings] == [
+    assert [
+        (finding.path, finding.value, finding.access_gained) for finding in findings
+    ] == [
         (
             rf"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\{key_name}\EvilSvc",
             r"C:\evil_svc.exe",
+            AccessLevel.SYSTEM,
         )
     ]
-    assert findings[0].access_gained is AccessLevel.SYSTEM
 
 
-def test_run_services_does_not_read_the_once_key(tmp_path: Path) -> None:
-    """The two keys are separate checks, so one never reports the other's values."""
-    plugin = make_plugin(RunServices, tmp_path)
+@pytest.mark.parametrize(
+    ("plugin_cls", "other_key"),
+    [(RunServices, "RunServicesOnce"), (RunServicesOnce, "RunServices")],
+    ids=["run_services", "run_services_once"],
+)
+def test_a_value_of_the_other_key_yields_no_row(
+    tmp_path: Path, plugin_cls: type, other_key: str
+) -> None:
+    """Each key has a check of its own, so the other key's value yields no row here."""
+    plugin = make_plugin(plugin_cls, tmp_path)
     setup_keys(
         plugin,
         {
-            r"Microsoft\Windows\CurrentVersion\RunServicesOnce": make_node(
-                values={"EvilOnce": r"C:\evil_once.exe"}
+            rf"Microsoft\Windows\CurrentVersion\{other_key}": make_node(
+                values={"EvilSvc": r"C:\evil_svc.exe"}
             )
         },
     )

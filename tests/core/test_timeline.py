@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -23,13 +24,15 @@ from pyrsistencesniper.core.timeline import (
 )
 
 _NOW = datetime(2026, 8, 10, tzinfo=UTC)
-_ANCIENT = datetime(1601, 1, 1, tzinfo=UTC)
-_FALLBACK = FileWriteTime(path="etc/cron.d/job")
-_FINDING = Finding(path="etc/cron.d/job", check_id="stub_check")
+_FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=UTC)
+_CLOCK_SKEW_ALLOWANCE = timedelta(hours=48)
+_CHECK_ID = "stub_check"
+_FALLBACK_EVIDENCE = FileWriteTime(path="etc/cron.d/job")
+_FINDING = Finding(path="etc/cron.d/job", check_id=_CHECK_ID)
 
 
 def _at(day: int, second: int = 0) -> datetime:
-    """A July 2026 timestamp, recent enough to pass the plausibility check."""
+    """Return a plausible time on a day of July 2026, some seconds past midnight."""
     return datetime(2026, 7, day, 0, 0, second, tzinfo=UTC)
 
 
@@ -38,9 +41,9 @@ def _exact(when: datetime, source: str, detail: str = "") -> TimeCandidate:
     return TimeCandidate(when, source, detail, Precision.EXACT)
 
 
-def _weak(when: datetime, source: str, detail: str = "") -> TimeCandidate:
-    """Build a candidate from evidence diluted beyond the mechanism."""
-    return TimeCandidate(when, source, detail, Precision.WEAK)
+def _weak(when: datetime, source: str) -> TimeCandidate:
+    """Build a candidate whose artifact also holds entries other than the mechanism."""
+    return TimeCandidate(when, source, "", Precision.WEAK)
 
 
 class _StubSources:
@@ -53,7 +56,7 @@ class _StubSources:
         candidates: Iterable[TimeCandidate] = (),
         *,
         available: bool = True,
-        fallback: tuple[TimeEvidence, ...] = (_FALLBACK,),
+        fallback: tuple[TimeEvidence, ...] = (_FALLBACK_EVIDENCE,),
         broken: Iterable[TimeEvidence] = (),
     ) -> None:
         self._candidates = list(candidates)
@@ -74,13 +77,13 @@ class _StubSources:
         """Return the fixed candidates, or fail as a corrupt artifact would."""
         self.asked.append(descriptor)
         if descriptor in self._broken:
-            raise RuntimeError("boom")
+            raise RuntimeError("corrupt artifact")
         return list(self._candidates)
 
 
 @pytest.fixture(autouse=True)
 def _frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Freeze the stage's clock at _NOW, so the plausibility window never moves."""
+    """Freeze the stage's clock at _NOW to hold the plausibility window in place."""
 
     class _Clock(datetime):
         """A datetime whose present moment is fixed."""
@@ -112,22 +115,24 @@ def test_format_ts_renders_one_sortable_utc_form(when: datetime, expected: str) 
 @pytest.mark.parametrize(
     ("when", "expected"),
     [
-        pytest.param(_ANCIENT, True, id="the FILETIME epoch is an unset field"),
+        pytest.param(_FILETIME_EPOCH, True, id="the FILETIME epoch is an unset field"),
         pytest.param(
             datetime(1989, 12, 31, 23, 59, 59, tzinfo=UTC), True, id="before 1990"
         ),
         pytest.param(datetime(1990, 1, 1, tzinfo=UTC), False, id="1990 itself"),
         pytest.param(datetime(2025, 6, 1, tzinfo=UTC), False, id="ordinary date"),
-        pytest.param(_NOW + timedelta(hours=48), False, id="at the skew allowance"),
+        pytest.param(_NOW + _CLOCK_SKEW_ALLOWANCE, False, id="at the skew allowance"),
         pytest.param(
-            _NOW + timedelta(hours=48, seconds=1), True, id="past the skew allowance"
+            _NOW + _CLOCK_SKEW_ALLOWANCE + timedelta(seconds=1),
+            True,
+            id="past the skew allowance",
         ),
     ],
 )
 def test_is_implausible_bounds_what_can_be_a_real_change(
     when: datetime, expected: bool
 ) -> None:
-    """A time before 1990 or beyond clock skew cannot describe a real change."""
+    """Times before 1990 or past the 48 hour clock skew allowance are implausible."""
     assert is_implausible(when, _NOW) is expected
 
 
@@ -135,8 +140,8 @@ def test_time_candidate_is_frozen() -> None:
     """Collected evidence is immutable, so no source can rewrite another's."""
     candidate = _exact(_at(20), "$MFT")
 
-    with pytest.raises(AttributeError):
-        candidate.source = "other"  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        candidate.source = "other"
 
 
 @pytest.mark.parametrize(
@@ -161,13 +166,49 @@ def test_time_candidate_is_frozen() -> None:
             id="a weak winner is labelled as weak",
         ),
         pytest.param(
-            [_exact(_at(20, second=2), "event log"), _exact(_at(20), "$MFT")],
+            [_exact(_FILETIME_EPOCH, "$MFT"), _exact(_at(20), "event log")],
+            "2026-07-20 00:00:00",
+            "event log",
+            id="an implausible time is passed over",
+        ),
+        pytest.param(
+            [_exact(_FILETIME_EPOCH, "$MFT"), _weak(_at(20), "event log")],
+            "2026-07-20 00:00:00",
+            "event log (weak)",
+            id="an implausible exact time yields to a plausible weak one",
+        ),
+    ],
+)
+def test_winner_is_the_newest_plausible_candidate_of_the_best_precision(
+    candidates: list[TimeCandidate], last_change: str, change_source: str
+) -> None:
+    """Precision outranks recency, and an implausible time is passed over."""
+    dated = timestamp(_FINDING, _StubSources(candidates))
+
+    assert (dated.last_change, dated.change_source, dated.change_evidence) == (
+        last_change,
+        change_source,
+        ChangeEvidence.RESOLVED,
+    )
+
+
+@pytest.mark.parametrize(
+    ("candidates", "last_change", "change_source"),
+    [
+        pytest.param(
+            [
+                _exact(_at(20, second=2), "event log"),
+                _exact(_at(20), "$MFT"),
+            ],
             "2026-07-20 00:00:00",
             "$MFT",
             id="two seconds apart is one write, settled by preference",
         ),
         pytest.param(
-            [_exact(_at(20, second=3), "event log"), _exact(_at(20), "$MFT")],
+            [
+                _exact(_at(20, second=3), "event log"),
+                _exact(_at(20), "$MFT"),
+            ],
             "2026-07-20 00:00:03",
             "event log",
             id="three seconds apart the newer wins whatever its source",
@@ -179,26 +220,30 @@ def test_time_candidate_is_frozen() -> None:
             id="a source outside the preference order loses a tie",
         ),
         pytest.param(
-            [_exact(_ANCIENT, "$MFT"), _exact(_at(20), "event log")],
+            [_exact(_at(20, second=1), "$MFTMirr"), _exact(_at(20), "event log")],
             "2026-07-20 00:00:00",
             "event log",
-            id="an implausible time never wins",
+            id="a source named like a preferred one ranks as unlisted",
         ),
         pytest.param(
-            [_exact(_ANCIENT, "$MFT"), _weak(_at(20), "event log")],
-            "2026-07-20 00:00:00",
-            "event log (weak)",
-            id="an implausible exact time yields to a plausible weak one",
+            [
+                _exact(_at(20), "$MFT"),
+                _exact(_at(20, second=1), "$MFT"),
+                _exact(_at(20, second=2), "event log"),
+            ],
+            "2026-07-20 00:00:01",
+            "$MFT",
+            id="a tie among one source's candidates goes to the newer",
         ),
     ],
 )
-def test_winner_is_the_newest_plausible_candidate_of_the_best_precision(
+def test_candidates_within_two_seconds_are_settled_by_source_preference(
     candidates: list[TimeCandidate], last_change: str, change_source: str
 ) -> None:
-    """Precision outranks recency, and a near tie is settled by source preference."""
-    result = timestamp(_FINDING, _StubSources(candidates))
+    """A near tie of two seconds or less goes to the preferred source."""
+    dated = timestamp(_FINDING, _StubSources(candidates))
 
-    assert (result.last_change, result.change_source, result.change_evidence) == (
+    assert (dated.last_change, dated.change_source, dated.change_evidence) == (
         last_change,
         change_source,
         ChangeEvidence.RESOLVED,
@@ -207,18 +252,18 @@ def test_winner_is_the_newest_plausible_candidate_of_the_best_precision(
 
 def test_every_candidate_is_listed_newest_first_with_its_markers() -> None:
     """The detail pane shows what was considered, refused candidates included."""
-    result = timestamp(
+    dated = timestamp(
         _FINDING,
         _StubSources(
             [
-                _exact(_ANCIENT, "$MFT", "record 5"),
+                _exact(_FILETIME_EPOCH, "$MFT", "record 5"),
                 _weak(_at(20), "event log"),
                 _exact(_at(22), "event log", "event 13"),
             ]
         ),
     )
 
-    assert result.change_candidates == (
+    assert dated.change_candidates == (
         "2026-07-22 00:00:00 - event log - event 13",
         "2026-07-20 00:00:00 - event log (weak)",
         "1601-01-01 00:00:00 - $MFT (implausible) - record 5",
@@ -226,15 +271,20 @@ def test_every_candidate_is_listed_newest_first_with_its_markers() -> None:
 
 
 def test_only_implausible_candidates_record_rejected() -> None:
-    """Times were found and every one was refused, which the column says."""
-    result = timestamp(_FINDING, _StubSources([_weak(_ANCIENT, "$MFT")]))
+    """Candidates that are all implausible are listed and record REJECTED."""
+    previously_dated = dataclasses.replace(
+        _FINDING, last_change="2026-07-20 00:00:00", change_source="$MFT"
+    )
+    sources = _StubSources([_weak(_FILETIME_EPOCH, "$MFT")])
 
-    assert (result.last_change, result.change_source, result.change_evidence) == (
+    dated = timestamp(previously_dated, sources)
+
+    assert (dated.last_change, dated.change_source, dated.change_evidence) == (
         "",
         "",
         ChangeEvidence.REJECTED,
     )
-    assert result.change_candidates == (
+    assert dated.change_candidates == (
         "1601-01-01 00:00:00 - $MFT (weak) (implausible)",
     )
 
@@ -242,45 +292,45 @@ def test_only_implausible_candidates_record_rejected() -> None:
 @pytest.mark.parametrize(
     ("available", "expected"),
     [(True, ChangeEvidence.NO_MATCH), (False, ChangeEvidence.NO_ARTIFACT)],
-    ids=["artifact read", "artifact not collected"],
+    ids=["artifact read", "artifact missing"],
 )
 def test_no_candidates_leave_the_columns_empty_and_say_why(
     available: bool, expected: ChangeEvidence
 ) -> None:
     """An undated finding shows blank, told apart by whether the artifact was read."""
-    result = timestamp(_FINDING, _StubSources(available=available))
+    dated = timestamp(_FINDING, _StubSources(available=available))
 
-    assert (result.last_change, result.change_source, result.change_candidates) == (
+    assert (dated.last_change, dated.change_source, dated.change_candidates) == (
         "",
         "",
         (),
     )
-    assert result.change_evidence is expected
+    assert dated.change_evidence is expected
 
 
 def test_finding_nothing_can_date_is_not_applicable() -> None:
-    """A finding with no evidence to consult asks no artifact and blames none."""
+    """Findings with no evidence to consult ask no source and record NOT_APPLICABLE."""
     sources = _StubSources([_exact(_at(20), "$MFT")], fallback=())
 
-    result = timestamp(_FINDING, sources)
+    dated = timestamp(_FINDING, sources)
 
-    assert result.change_evidence is ChangeEvidence.NOT_APPLICABLE
-    assert result.last_change == ""
+    assert dated.change_evidence is ChangeEvidence.NOT_APPLICABLE
+    assert dated.last_change == ""
     assert sources.asked == []
 
 
 @pytest.mark.parametrize(
     ("declared", "asked"),
     [
-        ((), [_FALLBACK]),
-        ((FileWriteTime(path="declared"),), [FileWriteTime("declared")]),
+        ((), [_FALLBACK_EVIDENCE]),
+        ((FileWriteTime(path="declared"),), [FileWriteTime(path="declared")]),
     ],
     ids=["none declared", "declared by the check"],
 )
 def test_declared_evidence_replaces_the_platform_fallback(
     declared: tuple[TimeEvidence, ...], asked: list[TimeEvidence]
 ) -> None:
-    """A check that knows what dates its finding is not second-guessed."""
+    """Only declared evidence is asked; a check declaring none gets the fallback."""
     sources = _StubSources()
     finding = Finding(path="etc/cron.d/job", time_evidence=declared)
 
@@ -289,35 +339,37 @@ def test_declared_evidence_replaces_the_platform_fallback(
     assert sources.asked == asked
 
 
-def test_source_that_raises_is_lost_coverage_not_a_miss() -> None:
+def test_source_that_raises_is_recorded_as_lost_coverage() -> None:
     """A failed read is recorded and the finding is marked as having no artifact."""
-    sources = _StubSources(available=True, broken=[_FALLBACK])
+    sources = _StubSources(available=True, broken=[_FALLBACK_EVIDENCE])
 
-    result = timestamp(_FINDING, sources)
+    dated = timestamp(_FINDING, sources)
 
-    assert result.change_evidence is ChangeEvidence.NO_ARTIFACT
-    assert result.last_change == ""
+    assert dated.change_evidence is ChangeEvidence.NO_ARTIFACT
+    assert dated.last_change == ""
     assert ledger.failures() == (
         CheckFailure(
-            check_id="stub_check", artifact="time evidence", error="RuntimeError: boom"
+            check_id=_CHECK_ID,
+            artifact="time evidence",
+            error="RuntimeError: corrupt artifact",
         ),
     )
 
 
-def test_source_that_raises_does_not_cost_the_evidence_that_was_read() -> None:
+def test_evidence_read_beside_a_failing_source_still_dates_the_finding() -> None:
     """One failing descriptor is recorded while another still dates the finding."""
     broken, readable = FileWriteTime(path="broken"), FileWriteTime(path="readable")
     finding = Finding(
-        path="etc/cron.d/job", check_id="stub_check", time_evidence=(broken, readable)
+        path="etc/cron.d/job", check_id=_CHECK_ID, time_evidence=(broken, readable)
     )
     sources = _StubSources([_exact(_at(20), "$MFT")], broken=[broken])
 
-    result = timestamp(finding, sources)
+    dated = timestamp(finding, sources)
 
-    assert (result.last_change, result.change_evidence) == (
+    assert (dated.last_change, dated.change_evidence) == (
         "2026-07-20 00:00:00",
         ChangeEvidence.RESOLVED,
     )
     assert [failure.label for failure in ledger.failures()] == [
-        "stub_check artifact time evidence"
+        f"{_CHECK_ID} artifact time evidence"
     ]

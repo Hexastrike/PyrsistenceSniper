@@ -13,8 +13,9 @@ ACCOUNTS = (
 )
 
 
-def linux_context(tmp_path: Path, files: dict[str, str]) -> LinuxContext:
-    """Build a context over a tree with two accounts and the given files."""
-    # The tree gets a folder of its own so that nothing beside it is discovered.
+def linux_context(
+    tmp_path: Path, files: dict[str, str], metadata_file: Path | None = None
+) -> LinuxContext:
+    """Build a context over an image folder of its own with two accounts and files."""
     root = make_tree(tmp_path / "image", {"etc/passwd": ACCOUNTS, **files})
-    return build_context(root, hostname="LAB")
+    return build_context(root, hostname="LAB", metadata_file=metadata_file)

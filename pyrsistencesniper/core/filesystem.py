@@ -1,8 +1,7 @@
-"""Host file access for image content: guarded probes and bounded reads."""
+"""Host file access for image content: guarded probes, bounded reads and listings."""
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import logging
 import os
@@ -13,139 +12,74 @@ from pyrsistencesniper.core import ledger
 
 logger = logging.getLogger(__name__)
 
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-_REPARSE_TAG_MOUNT_POINT = 0xA0000003
-_HASH_CHUNK_BYTES = 65536
-
 _LONG_PATH_PREFIX = "\\\\?\\"
+_DEVICE_NAMESPACE_PREFIX = "\\\\.\\"
 _UNC_PREFIX = "\\\\"
-_LONG_PATH_UNC_PREFIX = "\\\\?\\UNC\\"
 
-# Win32 caps a path at MAX_PATH (260) and a directory at MAX_PATH minus room for
-# an 8.3 name, so 248 is the first length at which any call may start refusing.
-_LONG_PATH_LIMIT = 248
+_MAX_PATH = 260
+_SHORT_NAME_CHARS = 12
+_DIRECTORY_PATH_LIMIT = _MAX_PATH - _SHORT_NAME_CHARS
+_UTF16_UNIT_BYTES = 2
+
+_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+_NO_FILE_TYPE = 0
 
 
 def on_windows() -> bool:
-    """Report whether this process is running on Windows itself."""
-    # The one place the host OS is read, and what a test of the Win32-only
-    # branches patches. Patching os.name on Python 3.11 also changes what
-    # pathlib.Path() builds and makes any bare Path() on POSIX raise.
+    """Report whether this process runs on Windows, the package's only host check."""
     return os.name == "nt"
 
 
+def _utf16_length(text: str) -> int:
+    """Count the UTF-16 code units Win32 measures the length of a path in."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // _UTF16_UNIT_BYTES
+
+
 def io_path(path: Path) -> Path:
-    """Return the path to hand a syscall, prefixed where Windows needs it."""
-    # With LongPathsEnabled at 0, Win32 reports a path at or over MAX_PATH as
-    # "not found", which a scanner cannot tell from an absent file. The prefix
-    # lifts the limit but disables normalization, so it is applied only to an
-    # absolute path with no relative segment, and only where the result goes
-    # straight to the OS. Never use it for a path that is logged or compared
-    # against the image root, which is why resolve() does not.
+    """Return the path for I/O, in the long path form where Win32 refuses its length."""
     if not on_windows():
         return path
     text = str(path)
-    if len(text) < _LONG_PATH_LIMIT or text.startswith(_LONG_PATH_PREFIX):
+    if (
+        text.startswith(_LONG_PATH_PREFIX)
+        or _utf16_length(text) < _DIRECTORY_PATH_LIMIT
+    ):
         return path
+    # The long path form takes a full path and leaves ".." unresolved.
     if not path.is_absolute() or ".." in path.parts:
         return path
+    return Path(long_path_form(text))
+
+
+def long_path_form(text: str) -> str:
+    """Return a full drive, share or device namespace path in the long path form."""
+    if text.startswith(_DEVICE_NAMESPACE_PREFIX):
+        return _LONG_PATH_PREFIX + text.removeprefix(_DEVICE_NAMESPACE_PREFIX)
     if text.startswith(_UNC_PREFIX):
-        return Path(_LONG_PATH_UNC_PREFIX + text[len(_UNC_PREFIX) :])
-    return Path(_LONG_PATH_PREFIX + text)
+        return _LONG_PATH_PREFIX + "UNC\\" + text.removeprefix(_UNC_PREFIX)
+    return _LONG_PATH_PREFIX + text
 
 
-# Every whole-file read of something the image supplies goes through here. A
-# hostile image names its own file sizes, so an uncapped read hands it the
-# scanner's memory.
+def _open_without_blocking(path: str, flags: int) -> int:
+    """Open a path with O_NONBLOCK where the host has it, so a FIFO opens at once."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
 def read_bounded(path: Path, limit: int) -> bytes:
-    """Read a whole file, raising ValueError when it is larger than the limit."""
-    with io_path(path).open("rb") as handle:
-        data = handle.read(limit + 1)
-    if len(data) > limit:
+    """Read a regular file of at most limit bytes; other files raise ValueError."""
+    with open(io_path(path), "rb", opener=_open_without_blocking) as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("file is a FIFO or device")
+        content = handle.read(limit + 1)
+    if len(content) > limit:
         raise ValueError(f"file exceeds {limit} bytes")
-    return data
+    return content
 
 
 def sha256_of(path: Path) -> str:
-    """Return the hex SHA-256 of a file, raising OSError when it cannot be read."""
-    hasher = hashlib.sha256()
+    """Return a file's SHA-256 as lowercase hex; an unreadable file raises OSError."""
     with io_path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(_HASH_CHUNK_BYTES), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
-def _is_reparse_point(path: Path) -> bool:
-    """Report whether a path is a reparse point, without opening it."""
-    # A junction or symlink on a mounted image routinely refuses to open while
-    # its target stays enumerable under its real name, so failing to read one
-    # costs no coverage. The attribute lives in the parent's directory index,
-    # which is why this never touches the entry itself.
-    if not on_windows():
-        return False
-    try:
-        with os.scandir(io_path(path.parent)) as entries:
-            for entry in entries:
-                if entry.name.lower() == path.name.lower():
-                    attributes = getattr(
-                        entry.stat(follow_symlinks=False), "st_file_attributes", 0
-                    )
-                    return bool(attributes & _FILE_ATTRIBUTE_REPARSE_POINT)
-    except OSError:
-        return False
-    return False
-
-
-def _record_skip(path: Path, error: OSError) -> None:
-    """Note an unreadable path, at the level its cause deserves."""
-    if error.errno in (errno.ENOENT, errno.ENOTDIR):
-        return
-    if _is_reparse_point(path):
-        logger.debug("Reparse point will not open, target read separately: %s", path)
-        return
-    logger.debug("Cannot read %s", path, exc_info=True)
-    ledger.record_skip(path, error)
-
-
-def safe_is_file(path: Path) -> bool | None:
-    """Report whether a path is a file, or None when that cannot be determined."""
-    # None and False mean different things: a file the scan could not look at
-    # versus one the image does not contain. Collapsing them would let an
-    # unreadable path be reported as evidence of absence.
-    try:
-        return io_path(path).is_file()
-    except OSError as error:
-        _record_skip(path, error)
-        return None
-
-
-def safe_is_dir(path: Path) -> bool | None:
-    """Report whether a path is a directory, or None when undeterminable."""
-    try:
-        return io_path(path).is_dir()
-    except OSError as error:
-        _record_skip(path, error)
-        return None
-
-
-def safe_exists(path: Path) -> bool | None:
-    """Report whether a path exists at all, or None when undeterminable."""
-    try:
-        return io_path(path).exists()
-    except OSError as error:
-        _record_skip(path, error)
-        return None
-
-
-def safe_iterdir(directory: Path) -> list[Path]:
-    """List directory entries, returning empty list on any OS error."""
-    try:
-        # Children of a prefixed directory carry the prefix; rebuild them under
-        # the caller's path so it never leaks into logs or comparisons.
-        return [directory / child.name for child in io_path(directory).iterdir()]
-    except OSError as error:
-        _record_skip(directory, error)
-        return []
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def is_link(status: os.stat_result) -> bool:
@@ -155,39 +89,103 @@ def is_link(status: os.stat_result) -> bool:
     return getattr(status, "st_reparse_tag", 0) == _REPARSE_TAG_MOUNT_POINT
 
 
-def _leads_elsewhere(entry: os.DirEntry[str]) -> bool:
-    """Report whether a directory entry is a symbolic link or a junction."""
-    if entry.is_symlink():
-        return True
+def _is_windows_link(entry: os.DirEntry[str]) -> bool:
+    """Report whether a Windows listing shows an entry as a link, junctions included."""
+    return on_windows() and is_link(entry.stat(follow_symlinks=False))
+
+
+def _listed_as_link(path: Path) -> bool:
+    """Report whether, on Windows, the folder above a path lists it as a link."""
     if not on_windows():
         return False
+    wanted = path.name.lower()
     try:
-        return is_link(entry.stat(follow_symlinks=False))
+        with os.scandir(io_path(path.parent)) as entries:
+            entry = next(
+                (listed for listed in entries if listed.name.lower() == wanted), None
+            )
     except OSError:
         return False
+    return entry is not None and _is_windows_link(entry)
 
 
-# A link inside an image points wherever its author chose. On a mounted image
-# that is the analyst's own disk, and two links pointing at each other make a
-# walk that never ends, so a walk of image content lists through here.
+def _record_skip(path: Path, error: OSError) -> None:
+    """Record a path the host refused to read, unless it is absent or a link."""
+    if ledger.is_absence(error):
+        return
+    if _listed_as_link(path):
+        logger.debug("Link refused to open, which costs no coverage: %s", path)
+        return
+    logger.debug("Host refused to read %s", path, exc_info=True)
+    ledger.record_skip(path, error)
+
+
+def _file_type(path: Path) -> int | None:
+    """Return the type bits of what a path leads to, None when the host refuses."""
+    try:
+        return stat.S_IFMT(io_path(path).stat().st_mode)
+    except ValueError:
+        # stat raises ValueError for a name holding NUL or unencodable on this host.
+        return _NO_FILE_TYPE
+    except OSError as error:
+        if ledger.is_absence(error):
+            return _NO_FILE_TYPE
+        _record_skip(path, error)
+        return None
+
+
+def safe_is_file(path: Path) -> bool | None:
+    """Report whether a path leads to a regular file, None when the host refuses."""
+    file_type = _file_type(path)
+    return None if file_type is None else file_type == stat.S_IFREG
+
+
+def safe_is_dir(path: Path) -> bool | None:
+    """Report whether a path leads to a directory, None when the host refuses."""
+    file_type = _file_type(path)
+    return None if file_type is None else file_type == stat.S_IFDIR
+
+
+def safe_exists(path: Path) -> bool | None:
+    """Report whether a path leads to anything, None when the host refuses."""
+    file_type = _file_type(path)
+    return None if file_type is None else file_type != _NO_FILE_TYPE
+
+
+def safe_iterdir(directory: Path) -> list[Path]:
+    """List a directory's entries under the path given, empty when it is unlistable."""
+    try:
+        with os.scandir(io_path(directory)) as entries:
+            return [directory / entry.name for entry in entries]
+    except OSError as error:
+        _record_skip(directory, error)
+        return []
+
+
+def _folded_name(path: Path) -> str:
+    """Return the casefolded name a listing sorts a path by."""
+    return path.name.casefold()
+
+
 def list_directory(directory: Path) -> tuple[list[Path], list[Path]]:
-    """Return a directory's subdirectories and regular files, links left out."""
+    """Return a directory's subdirectories and regular files by name, links left out."""
     subdirectories: list[Path] = []
     files: list[Path] = []
     try:
         with os.scandir(io_path(directory)) as entries:
             for entry in entries:
+                path = directory / entry.name
                 try:
-                    if _leads_elsewhere(entry):
+                    if entry.is_symlink() or _is_windows_link(entry):
                         continue
                     if entry.is_dir(follow_symlinks=False):
-                        subdirectories.append(directory / entry.name)
+                        subdirectories.append(path)
                     elif entry.is_file(follow_symlinks=False):
-                        files.append(directory / entry.name)
+                        files.append(path)
                 except OSError as error:
-                    _record_skip(directory / entry.name, error)
+                    _record_skip(path, error)
     except OSError as error:
         _record_skip(directory, error)
-    subdirectories.sort(key=lambda path: path.name.casefold())
-    files.sort(key=lambda path: path.name.casefold())
+    subdirectories.sort(key=_folded_name)
+    files.sort(key=_folded_name)
     return subdirectories, files

@@ -5,7 +5,11 @@ from __future__ import annotations
 from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
-from pyrsistencesniper.windows.sam import USER_LIST_REPORT_KEY, hidden_accounts
+from pyrsistencesniper.windows.sam import (
+    USER_LIST_REPORT_KEY,
+    HiddenAccountEntry,
+    hidden_accounts,
+)
 
 
 @register_plugin
@@ -17,24 +21,35 @@ class HiddenLocalAccount(WindowsPlugin):
         technique="Hidden Local Account",
         mitre_id="T1564.002",
         description=(
-            "A SpecialAccounts\\UserList entry set to 0 removes the named "
-            "account from the sign-in screen and from the Settings user list. "
-            "Windows creates no entry here by default, so a zero is a "
-            "deliberate decision to keep an account out of sight and is the "
-            "standard companion to a backdoor local account."
+            "A SpecialAccounts\\UserList DWORD of 0 removes the account it names, "
+            "and one of 0x10000 every account whose name starts with it, from the "
+            "sign-in screen and from the account lists of Settings and Control "
+            "Panel. Windows creates no such value by default, so each one was set "
+            "to keep accounts out of sight, as attackers do for the backdoor "
+            "accounts they add."
         ),
     )
 
-    # The value is a sentence about an account. Parsed as a command line, an
-    # account name with a dot would be looked up as a file.
     def run(self) -> list[Finding]:
-        """Report every account SpecialAccounts hides from the sign-in screen."""
+        """Report each hiding entry as a sentence, with no command line to resolve."""
         return [
             self.make_finding(
-                path=f"{USER_LIST_REPORT_KEY}\\{account_name}",
-                value=f"{account_name} is hidden from the sign-in screen",
+                path=f"{USER_LIST_REPORT_KEY}\\{entry.name or '(Default)'}",
+                value=_hidden_accounts_sentence(entry),
                 access=AccessLevel.SYSTEM,
                 command="",
             )
-            for account_name in hidden_accounts(self.context)
+            for entry in hidden_accounts(self.context)
         ]
+
+
+def _hidden_accounts_sentence(entry: HiddenAccountEntry) -> str:
+    """Name the accounts a UserList entry hides from the sign-in screen."""
+    if not entry.by_prefix:
+        return f"{entry.name} is hidden from the sign-in screen"
+    if not entry.name:
+        return "Every account is hidden from the sign-in screen"
+    return (
+        f"{entry.name}* (accounts starting with {entry.name}) are hidden "
+        "from the sign-in screen"
+    )

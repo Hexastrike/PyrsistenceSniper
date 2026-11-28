@@ -1,3 +1,3 @@
-"""Detection pipeline stages that turn checks into classified findings."""
+"""The supported platforms and the pipeline that runs their checks."""
 
 from __future__ import annotations

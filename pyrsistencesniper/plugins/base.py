@@ -13,21 +13,11 @@ from pyrsistencesniper.core.models import (
 )
 from pyrsistencesniper.core.platform import ScanContext
 
-# Plugins filter at two levels, and the split is load-bearing.
-#   run(): reject values that are not valid findings at all - garbage data,
-#     non-executable flags, wrong value types. This is data quality, and nothing
-#     dropped here can be recovered with --min-severity.
-#   Detection profile allow/block rules: suppress values that are valid
-#     persistence entries but known-good defaults (explorer.exe for
-#     winlogon_shell). This is policy, and --min-severity info shows it again.
-# Suppress inside run() only when no evidence could make the value a finding.
-
 
 class PersistencePlugin(ABC):
-    """Base class for persistence detection plugins."""
+    """Base class for checks, each reading the images of the platform it names."""
 
     definition: ClassVar[CheckDefinition[Any]]
-    # The platform whose images this check reads, set by each OS base class
     platform: ClassVar[str]
 
     def __init__(self, context: ScanContext) -> None:
@@ -44,18 +34,18 @@ class PersistencePlugin(ABC):
         resolve_target: str = "",
         time_evidence: tuple[TimeEvidence, ...] = (),
     ) -> Finding:
-        """Create a Finding populated with this plugin's definition metadata."""
-        check = self.definition
+        """Build a finding with the check's metadata and the host's name filled in."""
+        definition = self.definition
         return Finding(
             path=path,
             value=value,
-            technique=check.technique,
-            mitre_id=check.mitre_id,
-            description=description or check.description,
+            technique=definition.technique,
+            mitre_id=definition.mitre_id,
+            description=description or definition.description,
             access_gained=access,
             hostname=self.context.hostname,
-            check_id=check.id,
-            references=check.reference_links,
+            check_id=definition.id,
+            references=definition.reference_links,
             command=command,
             resolve_target=resolve_target,
             time_evidence=time_evidence,
@@ -63,4 +53,4 @@ class PersistencePlugin(ABC):
 
     @abstractmethod
     def run(self) -> list[Finding]:
-        """Return the findings this check produces for the scanned image."""
+        """Report every persistence entry; the profile ranks the known-good ones."""

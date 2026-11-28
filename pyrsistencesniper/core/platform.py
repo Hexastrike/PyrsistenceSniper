@@ -14,14 +14,12 @@ from pyrsistencesniper.core.models import Finding, SourceRecord
 class ScanContext(ABC):
     """What one scan reads from, whichever operating system the image holds."""
 
-    # The platform name, which a check carries to run against this context
     platform: ClassVar[str]
-    root: Path
 
     @property
     @abstractmethod
     def hostname(self) -> str:
-        """Return the scanned host's name, empty when the image does not say."""
+        """Return the scanned host's name, empty when it is unknown."""
 
     @abstractmethod
     def inventory(self) -> tuple[SourceRecord, ...]:
@@ -47,7 +45,6 @@ class ContextBuilder(Protocol):
         self, path: Path, hostname: str, metadata_file: Path | None
     ) -> ScanContext:
         """Return the context for a target, a hostname override and a metadata file."""
-        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,12 +55,11 @@ class Platform:
     default_profile: Path
     detects: Callable[[Path], bool]
     build_context: ContextBuilder
-    # The command line option that names this system's file-metadata record,
-    # the one artifact holding what collected copies of files cannot
+    # The command line option that names this system's file-metadata record
     metadata_option: str
     # How a report explains this system's Last Change column
     change_basis: str
     # The artifacts whose absence leaves that column empty
     change_artifacts: str
     # Downloads this system's reference data and returns a line saying what it stored
-    refresh_data: Callable[[], str] | None = None
+    refresh_data: Callable[[], str]

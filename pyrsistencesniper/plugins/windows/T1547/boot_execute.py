@@ -7,23 +7,26 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
+_SESSION_MANAGER_KEY = r"SYSTEM\{controlset}\Control\Session Manager"
+
 
 @register_plugin
 class BootExecute(WindowsPlugin):
-    """Reports the programs the BootExecute value runs before the subsystems start."""
+    """Reports the programs both BootExecute values run before the subsystems start."""
 
     definition = CheckDefinition(
         id="boot_execute",
         technique="Boot Execute",
         mitre_id="T1547.001",
         description=(
-            "Session Manager BootExecute programs run before the Windows subsystem "
-            "starts. The default is 'autocheck autochk *'."
+            "Session Manager BootExecute and BootExecuteNoPnpSync programs run before "
+            "the Windows subsystem starts. The default of BootExecute is "
+            "'autocheck autochk *'."
         ),
         targets=(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Control\Session Manager",
-                values="BootExecute",
+                path=_SESSION_MANAGER_KEY,
+                values=("BootExecute", "BootExecuteNoPnpSync"),
                 scope=HiveScope.HKLM,
             ),
         ),
@@ -32,20 +35,21 @@ class BootExecute(WindowsPlugin):
 
 @register_plugin
 class SetupExecute(WindowsPlugin):
-    """Reports the programs the SetupExecute value runs during early system setup."""
+    """Reports the programs both SetupExecute values run during early boot."""
 
     definition = CheckDefinition(
         id="setup_execute",
         technique="Setup Execute",
         mitre_id="T1547.001",
         description=(
-            "SetupExecute programs run during early system setup, before the graphical "
-            "shell. The value is normally set only while Windows is being installed."
+            "SetupExecute and SetupExecuteNoPnpSync programs run during early boot, "
+            "before the graphical shell. Windows sets SetupExecute while it is being "
+            "installed, and to a poqexec.exe command while updates are pending."
         ),
         targets=(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Control\Session Manager",
-                values="SetupExecute",
+                path=_SESSION_MANAGER_KEY,
+                values=("SetupExecute", "SetupExecuteNoPnpSync"),
                 scope=HiveScope.HKLM,
             ),
         ),
@@ -66,7 +70,7 @@ class PlatformExecute(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Control\Session Manager",
+                path=_SESSION_MANAGER_KEY,
                 values="PlatformExecute",
                 scope=HiveScope.HKLM,
             ),
@@ -88,7 +92,7 @@ class SessionManagerExecute(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Control\Session Manager",
+                path=_SESSION_MANAGER_KEY,
                 values="Execute",
                 scope=HiveScope.HKLM,
             ),
@@ -110,7 +114,7 @@ class S0InitialCommand(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Control\Session Manager",
+                path=_SESSION_MANAGER_KEY,
                 values="S0InitialCommand",
                 scope=HiveScope.HKLM,
             ),
@@ -153,7 +157,7 @@ class SessionManagerSubSystems(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Control\Session Manager\SubSystems",
+                path=rf"{_SESSION_MANAGER_KEY}\SubSystems",
                 values="Windows",
                 scope=HiveScope.HKLM,
             ),

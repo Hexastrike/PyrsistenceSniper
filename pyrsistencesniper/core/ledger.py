@@ -1,4 +1,4 @@
-"""Scan ledger: what one scan could not read, kept so its silence is reportable."""
+"""Scan ledger: what one scan failed to read, kept for its report."""
 
 from __future__ import annotations
 
@@ -10,23 +10,34 @@ from pyrsistencesniper.core.models import CheckFailure
 
 logger = logging.getLogger(__name__)
 
-# One scan's lost coverage, so a report can tell "found nothing here" from
-# "could not look here". Whoever starts a scan calls reset() first, and that
-# call is what scopes the ledger to the scan: nothing an earlier one lost can
-# leak into the next report.
-_skipped: dict[str, str] = {}
+_MAX_REASON_CHARS = 300
+_ERROR_INVALID_NAME = 123
+_ERROR_CANT_RESOLVE_FILENAME = 1921
+_ABSENT_ERRNOS: frozenset[int] = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+_ABSENT_WINERRORS: frozenset[int] = frozenset(
+    {_ERROR_INVALID_NAME, _ERROR_CANT_RESOLVE_FILENAME}
+)
+
+_skipped_paths: dict[str, str] = {}
 _check_failures: dict[str, CheckFailure] = {}
 _partial_reads: dict[str, CheckFailure] = {}
 _artifact_failures: dict[str, CheckFailure] = {}
 
-# A reason is shown on one report line, and an image can make it any length.
-_MAX_REASON_CHARS = 300
-
 
 def reset() -> None:
     """Forget everything an earlier scan recorded."""
-    for records in (_skipped, _check_failures, _partial_reads, _artifact_failures):
-        records.clear()
+    _skipped_paths.clear()
+    _check_failures.clear()
+    _partial_reads.clear()
+    _artifact_failures.clear()
+
+
+def is_absence(reason: BaseException | str) -> bool:
+    """Report whether a failure says the image holds nothing at the path."""
+    return isinstance(reason, OSError) and (
+        reason.errno in _ABSENT_ERRNOS
+        or getattr(reason, "winerror", None) in _ABSENT_WINERRORS
+    )
 
 
 def describe_failure(reason: BaseException | str) -> str:
@@ -34,44 +45,48 @@ def describe_failure(reason: BaseException | str) -> str:
     if isinstance(reason, BaseException):
         text = f"{type(reason).__name__}: {reason}"
     else:
-        text = str(reason)
-    if len(text) <= _MAX_REASON_CHARS:
-        return text
-    return f"{text[:_MAX_REASON_CHARS]} ... ({len(text)} characters)"
+        text = reason
+    line = " ".join(text.splitlines())
+    if len(line) <= _MAX_REASON_CHARS:
+        return line
+    return f"{line[:_MAX_REASON_CHARS]} ... ({len(line)} characters)"
 
 
 def record_skip(path: Path, error: OSError) -> None:
-    """Note a path the scan could not read."""
-    _skipped[str(path)] = describe_failure(error)
+    """Note a path the scan failed to read."""
+    _skipped_paths[str(path)] = describe_failure(error)
 
 
 def skipped_paths() -> dict[str, str]:
-    """Return the paths this scan could not read, mapped to the error each gave."""
-    return dict(_skipped)
+    """Return the paths this scan failed to read, mapped to the error each gave."""
+    return dict(_skipped_paths)
 
 
 def record_check_failure(check_id: str, reason: BaseException | str) -> None:
-    """Note a check or plugin module that raised and so produced nothing."""
-    _check_failures.setdefault(
-        check_id, CheckFailure(check_id=check_id, error=describe_failure(reason))
+    """Note a check or plugin module that raised, warning once per id."""
+    if check_id in _check_failures:
+        return
+    failure = CheckFailure(check_id=check_id, error=describe_failure(reason))
+    _check_failures[check_id] = failure
+    logger.warning(
+        "Check %s failed and produced no findings: %s", check_id, failure.error
     )
 
 
 def record_partial_read(source: str, reason: BaseException | str) -> None:
-    """Note a named evidence source that could only be read in part."""
+    """Note an evidence source that was read in part, warning once per source."""
     if source in _partial_reads:
         return
     failure = CheckFailure(artifact=source, error=describe_failure(reason))
     _partial_reads[source] = failure
-    logger.warning("%s could only be read in part: %s", source, failure.error)
+    logger.warning("%s was read in part: %s", source, failure.error)
 
 
 def record_artifact_failure(
     check_id: str, artifact: Path | str, reason: BaseException | str
 ) -> None:
-    """Note an artifact that exists but would not parse, so its silence is reported."""
-    # An artifact the image never held is a real negative and is left unrecorded.
-    if isinstance(reason, OSError) and reason.errno in (errno.ENOENT, errno.ENOTDIR):
+    """Note an artifact a check failed to read or parse; an absent one is left out."""
+    if is_absence(reason):
         return
     failure = CheckFailure(
         check_id=check_id, artifact=str(artifact), error=describe_failure(reason)
@@ -80,12 +95,12 @@ def record_artifact_failure(
         return
     _artifact_failures[failure.label] = failure
     logger.warning(
-        "Check %s could not read artifact %s: %s", check_id, artifact, failure.error
+        "Check %s failed to read artifact %s: %s", check_id, artifact, failure.error
     )
 
 
 def failures() -> tuple[CheckFailure, ...]:
-    """Return everything that produced nothing: checks, then sources, then artifacts."""
+    """Return checks in the order they failed, then sources and artifacts by name."""
     return (
         *_check_failures.values(),
         *(_partial_reads[source] for source in sorted(_partial_reads)),

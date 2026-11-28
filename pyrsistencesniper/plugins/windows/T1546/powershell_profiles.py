@@ -2,44 +2,36 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.context import UserProfile
-from pyrsistencesniper.windows.paths import expand_env_vars
+from pyrsistencesniper.windows.paths import ascii_lower
 from pyrsistencesniper.windows.registry import HiveProtocol, registry_value_to_str
 
-# Every host loads profile.ps1 plus its own Microsoft.<Host>_profile.ps1, so the
-# directories are enumerated by suffix. That also finds the ISE and VSCode
-# profiles.
-_PROFILE_FILE_SUFFIX = "profile.ps1"
+_ALL_HOSTS_PROFILE = "profile.ps1"
+_HOST_PROFILE_SUFFIX = f"_{_ALL_HOSTS_PROFILE}"
 
 _WINDOWS_POWERSHELL_HOMES: tuple[str, ...] = (
     r"Windows\System32\WindowsPowerShell\v1.0",
     r"Windows\SysWOW64\WindowsPowerShell\v1.0",
 )
-
-# $PSHOME for PowerShell Core is versioned (7, 7-preview, 6), so the install
-# roots are found by walking.
-_POWERSHELL_CORE_INSTALL_ROOTS: tuple[str, ...] = (
+_POWERSHELL_INSTALL_ROOTS: tuple[str, ...] = (
     r"Program Files\PowerShell",
     r"Program Files (x86)\PowerShell",
 )
 
-_USER_PROFILE_DIRECTORIES: tuple[str, ...] = ("WindowsPowerShell", "PowerShell")
 
-_DEFAULT_DOCUMENTS = "Documents"
-
-# The redirection a user set, then the location Explorer last resolved it to.
-_SHELL_FOLDERS_KEYS: tuple[str, ...] = (
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
-)
-_DOCUMENTS_VALUE = "Personal"
-
-_ONEDRIVE_PREFIX = "onedrive"
+def _is_profile_script(file_name: str) -> bool:
+    """Report whether a file is profile.ps1 or a host's <ShellId>_profile.ps1."""
+    folded = ascii_lower(file_name)
+    return folded == _ALL_HOSTS_PROFILE or (
+        folded.endswith(_HOST_PROFILE_SUFFIX)
+        and len(folded) > len(_HOST_PROFILE_SUFFIX)
+    )
 
 
 @register_plugin
@@ -58,87 +50,75 @@ class PowerShellProfiles(WindowsPlugin):
         ),
     )
 
-    # Every folder is reached through resolve(): a Documents or profile folder
-    # may be a link, and resolve() refuses one that leads out of the image.
     def run(self) -> list[Finding]:
-        """Report every PowerShell profile script a session would auto-load."""
-        machine_scripts = [
-            script
-            for home in self._machine_homes()
-            for script in self._profile_scripts(home)
-        ]
-        hives = {
-            profile.username: hive for profile, hive in self.context.iter_user_hives()
-        }
-        user_scripts = [
-            script
-            for profile in self.context.user_profiles
-            for documents in self._documents_folders(
-                profile, hives.get(profile.username)
-            )
-            for directory_name in _USER_PROFILE_DIRECTORIES
-            for script in self._profile_scripts(
-                self.filesystem.resolve(f"{documents}\\{directory_name}")
-            )
-        ]
+        """Report the profile scripts of every $PSHOME and of each user's Documents."""
+        machine_scripts = self._profile_scripts(self._machine_homes())
+        user_scripts = self._profile_scripts(self._user_script_folders())
         return [
             *self._file_findings(machine_scripts, AccessLevel.SYSTEM),
             *self._file_findings(user_scripts, AccessLevel.USER),
         ]
 
     def _machine_homes(self) -> list[Path | None]:
-        """Return every $PSHOME on the image, for Windows PowerShell and Core alike."""
+        """Return both Windows PowerShell homes and each folder of an install root."""
         homes = [self.filesystem.resolve(home) for home in _WINDOWS_POWERSHELL_HOMES]
-        for install_root in _POWERSHELL_CORE_INSTALL_ROOTS:
+        for install_root in _POWERSHELL_INSTALL_ROOTS:
             root = self.filesystem.resolve(install_root)
             if root is not None:
                 homes.extend(self.filesystem.directories(root))
         return homes
 
+    def _user_script_folders(self) -> list[Path | None]:
+        """Return each Documents folder's WindowsPowerShell and PowerShell folder."""
+        hives = {
+            profile.username: hive for profile, hive in self.context.iter_user_hives()
+        }
+        return [
+            self.filesystem.resolve(rf"{documents}\{folder_name}")
+            for profile in self.context.user_profiles
+            for documents in self._documents_folders(
+                profile, hives.get(profile.username)
+            )
+            for folder_name in ("WindowsPowerShell", "PowerShell")
+        ]
+
     def _documents_folders(
         self, profile: UserProfile, hive: HiveProtocol | None
     ) -> list[str]:
-        """Return every Documents folder this user's profile scripts could sit in."""
-        # $PROFILE follows the MyDocuments shell folder, which OneDrive Known
-        # Folder Move repoints out of the profile root, so the recorded
-        # redirection is authoritative and the default path only a fallback.
-        home = f"Users\\{profile.username}"
-        folders = [f"{home}\\{_DEFAULT_DOCUMENTS}"]
-        redirected = self._redirected_documents(profile, hive)
-        if redirected:
-            folders.append(redirected)
-        # An image whose NTUSER.DAT was never collected still shows the sync root
-        # on disk, so the redirected profile scripts stay reachable without it.
-        home_directory = self.filesystem.resolve(home)
-        if home_directory is not None:
-            folders.extend(
-                f"{home}\\{entry.name}\\{_DEFAULT_DOCUMENTS}"
-                for entry in self.filesystem.directories(home_directory)
-                if entry.name.casefold().startswith(_ONEDRIVE_PREFIX)
-            )
-        return folders
+        """Return the Documents folder NTUSER.DAT names, else each one it could be."""
+        default = rf"{profile.home}\Documents"
+        if hive is not None:
+            return [self._recorded_documents(profile, hive) or default]
+        return [default, *self._onedrive_documents(profile.home)]
 
-    def _redirected_documents(
-        self, profile: UserProfile, hive: HiveProtocol | None
-    ) -> str:
-        """Read the user's MyDocuments location out of their own NTUSER.DAT."""
-        if hive is None:
-            return ""
-        for key_path in _SHELL_FOLDERS_KEYS:
-            node = self.registry.open_key(hive, key_path)
-            documents = (
-                registry_value_to_str(node.get(_DOCUMENTS_VALUE)) if node else ""
-            )
-            if documents:
-                return expand_env_vars(documents, profile.username).rstrip("\\")
-        return ""
-
-    def _profile_scripts(self, directory: Path | None) -> list[str]:
-        """Return the image path of every profile script one directory holds."""
-        if directory is None:
+    def _onedrive_documents(self, home: str) -> list[str]:
+        """Return the Documents folder of each OneDrive folder in a home folder."""
+        home_folder = self.filesystem.resolve(home)
+        if home_folder is None:
             return []
         return [
+            rf"{home}\{entry.name}\Documents"
+            for entry in self.filesystem.directories(home_folder)
+            if ascii_lower(entry.name).startswith("onedrive")
+        ]
+
+    def _recorded_documents(self, profile: UserProfile, hive: HiveProtocol) -> str:
+        """Return the Documents folder User Shell Folders records, else empty."""
+        shell_folders = self.registry.open_key(
+            hive,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        )
+        if shell_folders is None:
+            return ""
+        documents = registry_value_to_str(shell_folders.get("Personal"))
+        return "" if documents is None else profile.expand_variables(documents)
+
+    def _profile_scripts(self, folders: Iterable[Path | None]) -> list[str]:
+        """Return the image path of each profile script directly in the folders."""
+        return [
             self.filesystem.image_relative(entry)
-            for entry in self.filesystem.files(directory)
-            if entry.name.casefold().endswith(_PROFILE_FILE_SUFFIX)
+            for folder in folders
+            if folder is not None
+            for entry in self.filesystem.files(folder)
+            if _is_profile_script(entry.name)
         ]

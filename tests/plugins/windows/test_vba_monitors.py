@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pyrsistencesniper.core.models import AccessLevel
 from pyrsistencesniper.plugins.windows.T1137.vba_monitors import VbaMonitors
@@ -15,56 +15,89 @@ from .conftest import (
     setup_usrclass_only,
 )
 
-_FIRST_MONITOR_CLSID = "{13B4E945-2B11-4B60-94A9-B6CDE52F6F93}"
-_SECOND_MONITOR_CLSID = "{0002E157-0000-0000-C000-000000000046}"
-_OTHER_CLSID = "{11111111-2222-3333-4444-555566667777}"
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from pyrsistencesniper.core.models import Finding
+    from pyrsistencesniper.windows.registry import RegistryNode
+
+_FIRST_SERVER_KEY = r"CLSID\{13B4E945-2B11-4B60-94A9-B6CDE52F6F93}\InprocServer32"
+_SECOND_SERVER_KEY = r"CLSID\{0002E157-0000-0000-C000-000000000046}\InprocServer32"
 
 
-def _server(dll: str) -> object:
+def _server(dll: str) -> RegistryNode:
     """Build an InprocServer32 key whose unnamed value names a DLL."""
     return make_node(values={"(Default)": dll})
 
 
+def _rows(findings: list[Finding]) -> list[tuple[str, str, AccessLevel]]:
+    """Return the path, value and access of each finding, in report order."""
+    return [
+        (finding.path, finding.value, finding.access_gained) for finding in findings
+    ]
+
+
 def test_machine_registration_of_each_monitor_class_is_reported(tmp_path: Path) -> None:
-    """A monitor CLSID loads its DLL into every Office process on the host."""
+    """The DLL of each monitor class in the machine's classes is reported as SYSTEM."""
     plugin = make_plugin(VbaMonitors, tmp_path)
     setup_keys(
         plugin,
         {
-            rf"Classes\CLSID\{_FIRST_MONITOR_CLSID}\InprocServer32": _server(
-                r"C:\first.dll"
-            ),
-            rf"Classes\CLSID\{_SECOND_MONITOR_CLSID}\InprocServer32": _server(
-                r"C:\second.dll"
-            ),
+            rf"Classes\{_FIRST_SERVER_KEY}": _server(r"C:\first.dll"),
+            rf"Classes\{_SECOND_SERVER_KEY}": _server(r"C:\second.dll"),
         },
     )
 
     findings = plugin.run()
 
-    assert [
-        (finding.path, finding.value, finding.access_gained) for finding in findings
-    ] == [
+    assert _rows(findings) == [
         (
-            rf"HKLM\SOFTWARE\Classes\CLSID\{_FIRST_MONITOR_CLSID}\InprocServer32",
+            rf"HKLM\SOFTWARE\Classes\{_FIRST_SERVER_KEY}",
             r"C:\first.dll",
             AccessLevel.SYSTEM,
         ),
         (
-            rf"HKLM\SOFTWARE\Classes\CLSID\{_SECOND_MONITOR_CLSID}\InprocServer32",
+            rf"HKLM\SOFTWARE\Classes\{_SECOND_SERVER_KEY}",
             r"C:\second.dll",
             AccessLevel.SYSTEM,
         ),
     ]
 
 
-def test_server_key_without_a_default_value_is_not_reported(tmp_path: Path) -> None:
+def test_machine_registration_of_the_32_bit_view_is_reported(tmp_path: Path) -> None:
+    """The 32-bit registration below Wow6432Node is a row beside the native one."""
+    plugin = make_plugin(VbaMonitors, tmp_path)
+    setup_keys(
+        plugin,
+        {
+            rf"Classes\{_FIRST_SERVER_KEY}": _server(r"C:\vba64.dll"),
+            rf"Classes\Wow6432Node\{_FIRST_SERVER_KEY}": _server(r"C:\vba32.dll"),
+        },
+    )
+
+    findings = plugin.run()
+
+    assert _rows(findings) == [
+        (
+            rf"HKLM\SOFTWARE\Classes\{_FIRST_SERVER_KEY}",
+            r"C:\vba64.dll",
+            AccessLevel.SYSTEM,
+        ),
+        (
+            rf"HKLM\SOFTWARE\Classes\Wow6432Node\{_FIRST_SERVER_KEY}",
+            r"C:\vba32.dll",
+            AccessLevel.SYSTEM,
+        ),
+    ]
+
+
+def test_server_key_without_a_default_value_yields_no_row(tmp_path: Path) -> None:
     """An InprocServer32 key with no default value names no DLL to load."""
     plugin = make_plugin(VbaMonitors, tmp_path)
     setup_keys(
         plugin,
         {
-            rf"Classes\CLSID\{_FIRST_MONITOR_CLSID}\InprocServer32": make_node(
+            rf"Classes\{_FIRST_SERVER_KEY}": make_node(
                 values={"ThreadingModel": "Apartment"}
             )
         },
@@ -73,12 +106,16 @@ def test_server_key_without_a_default_value_is_not_reported(tmp_path: Path) -> N
     assert plugin.run() == []
 
 
-def test_class_that_is_no_vba_monitor_is_not_reported(tmp_path: Path) -> None:
-    """Only the known monitor classes are read, so another class yields no finding."""
+def test_class_outside_the_monitor_list_yields_no_row(tmp_path: Path) -> None:
+    """Only the known monitor classes are read, so another class yields no row."""
     plugin = make_plugin(VbaMonitors, tmp_path)
     setup_keys(
         plugin,
-        {rf"Classes\CLSID\{_OTHER_CLSID}\InprocServer32": _server(r"C:\other.dll")},
+        {
+            r"Classes\CLSID\{11111111-2222-3333-4444-555566667777}\InprocServer32": (
+                _server(r"C:\other.dll")
+            )
+        },
     )
 
     assert plugin.run() == []
@@ -89,22 +126,46 @@ def test_per_user_registration_is_read_from_the_usrclass_root(tmp_path: Path) ->
     plugin = make_plugin(
         VbaMonitors, tmp_path, user_profiles=make_user_profiles("alice")
     )
-    lookup = rf"CLSID\{_FIRST_MONITOR_CLSID}\InprocServer32"
-    setup_usrclass_only(plugin, {lookup: _server("evil.dll")})
+    setup_usrclass_only(plugin, {_FIRST_SERVER_KEY: _server("evil.dll")})
 
-    (finding,) = plugin.run()
+    findings = plugin.run()
 
-    assert finding.path == rf"HKU\alice\Software\Classes\{lookup}"
-    assert finding.value == "evil.dll"
-    assert finding.access_gained is AccessLevel.USER
+    assert _rows(findings) == [
+        (
+            rf"HKU\alice\Software\Classes\{_FIRST_SERVER_KEY}",
+            "evil.dll",
+            AccessLevel.USER,
+        )
+    ]
 
 
-def test_per_user_registration_is_not_read_from_a_prefixed_path(tmp_path: Path) -> None:
-    """A hive answering only the prefixed path yields nothing, as on real images."""
+def test_per_user_registration_of_the_32_bit_view_is_reported(tmp_path: Path) -> None:
+    """A user's 32-bit registration below Wow6432Node of UsrClass.dat is reported."""
     plugin = make_plugin(
         VbaMonitors, tmp_path, user_profiles=make_user_profiles("alice")
     )
-    prefixed = rf"Software\Classes\CLSID\{_FIRST_MONITOR_CLSID}\InprocServer32"
-    setup_usrclass_only(plugin, {prefixed: _server("evil.dll")})
+    setup_usrclass_only(
+        plugin, {rf"Wow6432Node\{_FIRST_SERVER_KEY}": _server("evil32.dll")}
+    )
+
+    findings = plugin.run()
+
+    assert _rows(findings) == [
+        (
+            rf"HKU\alice\Software\Classes\Wow6432Node\{_FIRST_SERVER_KEY}",
+            "evil32.dll",
+            AccessLevel.USER,
+        )
+    ]
+
+
+def test_prefixed_registration_in_usrclass_yields_no_row(tmp_path: Path) -> None:
+    """A server key below Software\\Classes inside UsrClass.dat yields no row."""
+    plugin = make_plugin(
+        VbaMonitors, tmp_path, user_profiles=make_user_profiles("alice")
+    )
+    setup_usrclass_only(
+        plugin, {rf"Software\Classes\{_FIRST_SERVER_KEY}": _server("prefixed.dll")}
+    )
 
     assert plugin.run() == []

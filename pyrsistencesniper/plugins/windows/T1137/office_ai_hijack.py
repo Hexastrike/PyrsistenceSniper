@@ -1,4 +1,4 @@
-"""Detect DLLs registered under the ClickToRun Office AI key (T1137.006)."""
+"""The COM DLLs registered under the ClickToRun Office 16.0 Common\\AI key."""
 
 from __future__ import annotations
 

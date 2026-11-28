@@ -2,19 +2,39 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import ClassVar
 
 from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
+from pyrsistencesniper.windows.paths import library_path, system32_library_file
 
 _LSA_KEY = r"Control\Lsa"
-_PROTECTION_ENABLED: frozenset[int] = frozenset({1, 2})
+_ACTIVE_LSA_KEY = rf"SYSTEM\{{controlset}}\{_LSA_KEY}"
+_PROTECTION_ON_SETTINGS: frozenset[int] = frozenset({1, 2})
+
+
+def _loaded_library(package: str) -> str:
+    """Return the DLL lsass loads for a package, a relative folder below System32."""
+    dll = library_path(package)
+    return system32_library_file(dll) if "\\" in dll else dll
+
+
+class _LsaPackageList(WindowsPlugin):
+    """Base of the LSA package lists, each package resolved at the DLL lsass loads."""
+
+    def run(self) -> list[Finding]:
+        """Report each package, resolved at the DLL LoadLibrary opens in lsass."""
+        return [
+            replace(finding, command="", resolve_target=_loaded_library(finding.value))
+            for finding in super().run()
+        ]
 
 
 @register_plugin
-class AuthenticationPackages(WindowsPlugin):
+class AuthenticationPackages(_LsaPackageList):
     """Reports the authentication package DLLs LSA loads at system start."""
 
     definition = CheckDefinition(
@@ -27,7 +47,7 @@ class AuthenticationPackages(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Control\Lsa",
+                path=_ACTIVE_LSA_KEY,
                 values="Authentication Packages",
                 scope=HiveScope.HKLM,
             ),
@@ -36,7 +56,7 @@ class AuthenticationPackages(WindowsPlugin):
 
 
 @register_plugin
-class SecurityPackages(WindowsPlugin):
+class SecurityPackages(_LsaPackageList):
     """Reports the security support provider DLLs LSA loads into lsass.exe."""
 
     definition = CheckDefinition(
@@ -49,7 +69,7 @@ class SecurityPackages(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Control\Lsa",
+                path=_ACTIVE_LSA_KEY,
                 values="Security Packages",
                 scope=HiveScope.HKLM,
             ),
@@ -57,11 +77,8 @@ class SecurityPackages(WindowsPlugin):
     )
 
 
-# Both flags are DWORD values that switch a protection on with 1 or 2. An
-# enabled protection weakens nothing and a value of another type does not set
-# the flag, so neither is reported.
 class _LsaProtectionFlag(WindowsPlugin):
-    """Base for the LSA flags that are a finding only when not set to 1 or 2."""
+    """Base of the LSA flags reported when their number leaves a protection off."""
 
     flag_name: ClassVar[str]
 
@@ -69,7 +86,7 @@ class _LsaProtectionFlag(WindowsPlugin):
         """Report the flag when it holds a number that leaves the protection off."""
         lsa = self.context.control_set_key(_LSA_KEY)
         flag = lsa.get(self.flag_name) if lsa else None
-        if not isinstance(flag, int) or flag in _PROTECTION_ENABLED:
+        if not isinstance(flag, int) or flag in _PROTECTION_ON_SETTINGS:
             return []
         return [
             self.make_finding(

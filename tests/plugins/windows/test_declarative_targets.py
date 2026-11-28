@@ -10,6 +10,7 @@ from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
 from .conftest import (
+    ACTIVE_CONTROLSET,
     make_node,
     make_plugin,
     make_user_profiles,
@@ -21,18 +22,16 @@ from .conftest import (
 if TYPE_CHECKING:
     from pyrsistencesniper.core.models import Finding
 
-_CONTROLSET = "ControlSet001"
 _DECOY_KEY = r"Decoy\Path\No\Check\Declares"
 _SENTINEL = r"C:\sentinel\payload.exe"
 _SENTINEL_NAME = "SentinelValue"
 _SENTINEL_KEY = "SentinelKey"
 _USERNAME = "sentinel"
 _USER_CLASSES = r"software\classes"
-_WOW64_KEY = "Wow6432Node"
 
 
 def _checks(declarative: bool) -> list[tuple[str, type[WindowsPlugin]]]:
-    """Return the checks that leave run() to the engine, or those that do not."""
+    """Return the checks that inherit the engine's run(), or the hand-written ones."""
     return sorted(
         (check_id, plugin)
         for check_id, plugin in windows_checks().items()
@@ -40,10 +39,17 @@ def _checks(declarative: bool) -> list[tuple[str, type[WindowsPlugin]]]:
     )
 
 
+def _value_names(target: RegistryTarget) -> tuple[str, ...]:
+    """Return the value names a target declares as a tuple."""
+    if isinstance(target.values, str):
+        return (target.values,)
+    return target.values
+
+
 def _machine_key_path(target: RegistryTarget) -> str:
     """Return the key a machine target reads inside the hive its path names."""
     key_path = target.path.strip("\\").partition("\\")[2]
-    return key_path.replace("{controlset}", _CONTROLSET)
+    return key_path.replace("{controlset}", ACTIVE_CONTROLSET)
 
 
 def _after_user_classes(path: str) -> str | None:
@@ -78,30 +84,41 @@ def _redirected_key_paths(target: RegistryTarget) -> list[str]:
     hive_name = target.path.strip("\\").partition("\\")[0]
     if target.scope is not HiveScope.HKU and hive_name.upper() == "SOFTWARE":
         key_path = _machine_key_path(target)
-        if key_path.lower() == "classes" or key_path.lower().startswith("classes\\"):
-            paths.append(f"{key_path[:7]}\\{_WOW64_KEY}{key_path[7:]}")
+        top_key, _, below_top = key_path.partition("\\")
+        if top_key.lower() == "classes":
+            paths.append(f"{top_key}\\Wow6432Node\\{below_top}".rstrip("\\"))
         else:
-            paths.append(f"{_WOW64_KEY}\\{key_path}")
+            paths.append(f"Wow6432Node\\{key_path}")
     below_classes = _after_user_classes(target.path)
     if target.scope is not HiveScope.HKLM and below_classes is not None:
-        paths.append(f"{_WOW64_KEY}\\{below_classes}".rstrip("\\"))
+        paths.append(f"Wow6432Node\\{below_classes}".rstrip("\\"))
     return paths
 
 
-# A sections target reports the named values of subkeys, a recurse target the
-# values of direct subkeys, and any other target the values of the key itself.
 def _satisfying_node(target: RegistryTarget) -> object:
-    """Build a key shaped so that the target selects at least one value from it."""
+    """Build a key the target selects a sentinel from, nested when it reads subkeys."""
     if target.values == "*" or target.sections:
         names: tuple[str, ...] = (_SENTINEL_NAME,)
-    elif isinstance(target.values, str):
-        names = (target.values,)
     else:
-        names = target.values
+        names = _value_names(target)
     holder = make_node(name=_SENTINEL_KEY, values=dict.fromkeys(names, _SENTINEL))
     if target.sections or target.recurse:
         return make_node(children={_SENTINEL_KEY: holder})
     return holder
+
+
+def _reportable_values(cls: type[WindowsPlugin]) -> set[str]:
+    """Return the sentinels and the value names a check's targets report as values."""
+    return {
+        _SENTINEL,
+        _SENTINEL_NAME,
+        *(
+            name
+            for target in cls.definition.targets
+            if target.report_names
+            for name in _value_names(target)
+        ),
+    }
 
 
 def _run(
@@ -109,8 +126,22 @@ def _run(
 ) -> list[Finding]:
     """Run a check against a registry that answers only the given key paths."""
     plugin = make_plugin(cls, tmp_path, user_profiles=make_user_profiles(_USERNAME))
+    assert isinstance(plugin, WindowsPlugin)
     setup_keys(plugin, keys)
     return plugin.run()
+
+
+def _is_user_class_target(target: RegistryTarget) -> bool:
+    """Report whether a target reads a user's classes out of UsrClass.dat."""
+    return (
+        target.scope is not HiveScope.HKLM
+        and _after_user_classes(target.path) is not None
+    )
+
+
+def _reads_wow64_view(target: RegistryTarget) -> bool:
+    """Report whether a target is also read where 32-bit redirection puts its key."""
+    return target.include_wow64 and bool(_redirected_key_paths(target))
 
 
 _DECLARATIVE = _checks(declarative=True)
@@ -118,19 +149,12 @@ _HANDWRITTEN = _checks(declarative=False)
 _PER_USER_CLASS = [
     (check_id, cls)
     for check_id, cls in _DECLARATIVE
-    if any(
-        target.scope is not HiveScope.HKLM
-        and _after_user_classes(target.path) is not None
-        for target in cls.definition.targets
-    )
+    if any(_is_user_class_target(target) for target in cls.definition.targets)
 ]
 _WOW64 = [
     (check_id, cls)
     for check_id, cls in _DECLARATIVE
-    if any(
-        target.include_wow64 and _redirected_key_paths(target)
-        for target in cls.definition.targets
-    )
+    if any(_reads_wow64_view(target) for target in cls.definition.targets)
 ]
 
 
@@ -139,19 +163,18 @@ def _ids(checks: list[tuple[str, type[WindowsPlugin]]]) -> list[str]:
     return [check_id for check_id, _cls in checks]
 
 
-# An empty sweep passes without running anything, and a check that inherits
-# run() without declaring a target reads nothing and can never report.
 def test_sweeps_cover_the_registered_checks() -> None:
     """Each sweep holds checks, and every declarative check declares a target."""
     idle = [check_id for check_id, cls in _DECLARATIVE if not cls.definition.targets]
+    sweeps = {
+        "declarative": _DECLARATIVE,
+        "handwritten": _HANDWRITTEN,
+        "per_user_class": _PER_USER_CLASS,
+        "wow64": _WOW64,
+    }
 
     assert idle == []
-    assert [bool(sweep) for sweep in (_DECLARATIVE, _HANDWRITTEN, _PER_USER_CLASS)] == [
-        True,
-        True,
-        True,
-    ]
-    assert _ids(_WOW64) != []
+    assert [name for name, sweep in sweeps.items() if not sweep] == []
 
 
 @pytest.mark.parametrize(("check_id", "cls"), _DECLARATIVE, ids=_ids(_DECLARATIVE))
@@ -184,25 +207,11 @@ def test_declarative_check_reports_what_its_targets_select_and_nothing_else(
     findings = _run(cls, tmp_path, keys)
 
     assert {finding.check_id for finding in findings} == {check_id}
-    assert {finding.value for finding in findings} <= {
-        _SENTINEL,
-        _SENTINEL_NAME,
-        *(
-            name
-            for target in cls.definition.targets
-            if target.report_names and not isinstance(target.values, str)
-            for name in target.values
-        ),
-        *(
-            target.values
-            for target in cls.definition.targets
-            if target.report_names and isinstance(target.values, str)
-        ),
-    }
+    assert {finding.value for finding in findings} <= _reportable_values(cls)
 
 
 @pytest.mark.parametrize(("check_id", "cls"), _DECLARATIVE, ids=_ids(_DECLARATIVE))
-def test_declarative_check_ignores_a_key_it_does_not_declare(
+def test_declarative_check_ignores_an_undeclared_key(
     check_id: str, cls: type[WindowsPlugin], tmp_path: Path
 ) -> None:
     """A registry answering only an undeclared key yields nothing, pinning the read."""
@@ -212,10 +221,10 @@ def test_declarative_check_ignores_a_key_it_does_not_declare(
 
 
 @pytest.mark.parametrize(("check_id", "cls"), _HANDWRITTEN, ids=_ids(_HANDWRITTEN))
-def test_handwritten_check_ignores_a_key_it_does_not_read(
+def test_handwritten_check_ignores_a_decoy_key(
     check_id: str, cls: type[WindowsPlugin], tmp_path: Path
 ) -> None:
-    """A hand-written check yields nothing from a key it does not read."""
+    """A hand-written check yields nothing from a decoy key holding sentinels."""
     child = make_node(name=_SENTINEL_KEY, values={_SENTINEL_NAME: _SENTINEL})
     node = make_node(
         values={_SENTINEL_NAME: _SENTINEL}, children={_SENTINEL_KEY: child}
@@ -232,12 +241,10 @@ def test_per_user_class_target_is_read_from_usrclass(
 ) -> None:
     """A user's classes are read from UsrClass.dat and reported under that user."""
     class_targets = [
-        target
-        for target in cls.definition.targets
-        if target.scope is not HiveScope.HKLM
-        and _after_user_classes(target.path) is not None
+        target for target in cls.definition.targets if _is_user_class_target(target)
     ]
     plugin = make_plugin(cls, tmp_path, user_profiles=make_user_profiles(_USERNAME))
+    assert isinstance(plugin, WindowsPlugin)
     setup_usrclass_only(
         plugin,
         {_user_key_path(target): _satisfying_node(target) for target in class_targets},
@@ -246,7 +253,8 @@ def test_per_user_class_target_is_read_from_usrclass(
     findings = plugin.run()
 
     reported_below = tuple(
-        "HKU\\" + _USERNAME + "\\" + target.path.strip("\\") for target in class_targets
+        "\\".join(("HKU", _USERNAME, target.path.strip("\\")))
+        for target in class_targets
     )
     assert findings != []
     assert [
@@ -264,8 +272,7 @@ def test_wow64_target_is_read_from_its_redirected_key(
     silent = [
         target.path
         for target in cls.definition.targets
-        if target.include_wow64
-        and _redirected_key_paths(target)
+        if _reads_wow64_view(target)
         and not _run(
             cls,
             tmp_path,

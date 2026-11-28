@@ -2,33 +2,34 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from pyrsistencesniper.core.models import FileWriteTime, Finding, TimeEvidence
 from pyrsistencesniper.core.timeline import Precision, TimeCandidate, format_ts
 from pyrsistencesniper.posix.filesystem import PosixImage
 
-_SOURCE = "bodyfile"
-# A file cannot be written before it exists. Content time earlier than the
-# creation time by more than this means it was set back or carried over by a copy.
-_BACKDATE_SLACK_SECONDS = 60
+_BODYFILE_SOURCE = "bodyfile"
+_BACKDATING_SLACK = timedelta(seconds=60)
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-def _moment(epoch: int) -> datetime:
-    """Convert recorded epoch seconds to aware UTC."""
-    return datetime.fromtimestamp(epoch, tz=UTC)
+def _recorded_time(seconds: int) -> datetime | None:
+    """Return epoch seconds as UTC, None when unset or past what a datetime holds."""
+    if seconds <= 0:
+        return None
+    try:
+        return _UNIX_EPOCH + timedelta(seconds=seconds)
+    except OverflowError:
+        return None
 
 
-# Only the bodyfile is consulted: it was written from the live inodes when the
-# evidence was taken. The times of the collected copies are never used, because
-# extraction and repacking replace them with times of their own.
 class LinuxEvidence:
-    """The time sources of a Linux image, as the timeline executor reads them."""
+    """A Linux image's time source, its bodyfile, as the timeline stage reads it."""
 
-    tie_preference = (_SOURCE,)
+    tie_preference = (_BODYFILE_SOURCE,)
 
     def __init__(self, filesystem: PosixImage) -> None:
-        self._fs = filesystem
+        self._filesystem = filesystem
 
     def fallback(self, finding: Finding) -> tuple[TimeEvidence, ...]:
         """Date a finding from the file it was read from, absent other evidence."""
@@ -38,30 +39,38 @@ class LinuxEvidence:
 
     def available(self, descriptor: TimeEvidence) -> bool:
         """Report whether a bodyfile was supplied to answer file evidence."""
-        return isinstance(descriptor, FileWriteTime) and self._fs.bodyfile is not None
+        return (
+            isinstance(descriptor, FileWriteTime)
+            and self._filesystem.bodyfile is not None
+        )
 
     def candidates(self, descriptor: TimeEvidence) -> list[TimeCandidate]:
         """Return the content-modification time recorded for a declared file."""
         if not isinstance(descriptor, FileWriteTime):
             return []
-        entry = self._fs.metadata(descriptor.path)
-        if entry is None or entry.modified <= 0:
+        entry = self._filesystem.metadata(descriptor.path)
+        if entry is None:
             return []
-        detail = f"modified time of {descriptor.path}"
-        if entry.changed > 0:
-            detail += f"; inode changed {format_ts(_moment(entry.changed))}"
-        if entry.born > 0:
-            detail += f"; created {format_ts(_moment(entry.born))}"
-            if entry.modified < entry.born - _BACKDATE_SLACK_SECONDS:
-                detail += (
-                    "; backdating hint: content time predates creation, "
+        modified = _recorded_time(entry.modified)
+        if modified is None:
+            return []
+        details = [f"modified time of {descriptor.path}"]
+        changed = _recorded_time(entry.changed)
+        if changed is not None:
+            details.append(f"inode changed {format_ts(changed)}")
+        born = _recorded_time(entry.born)
+        if born is not None:
+            details.append(f"created {format_ts(born)}")
+            if modified < born - _BACKDATING_SLACK:
+                details.append(
+                    "backdating hint: content time predates creation, "
                     "so it was set back or carried over by a copy"
                 )
         return [
             TimeCandidate(
-                when=_moment(entry.modified),
-                source=_SOURCE,
-                detail=detail,
+                when=modified,
+                source=_BODYFILE_SOURCE,
+                detail="; ".join(details),
                 precision=Precision.WEAK if descriptor.weak else Precision.EXACT,
             )
         ]

@@ -1,43 +1,63 @@
-"""Configure the package logger."""
-
-# Package-wide logging policy. A failure that costs the run a whole check,
-# artifact or hive is a WARNING naming what was lost plus a DEBUG carrying the
-# traceback. A failure recovered from without losing coverage is a DEBUG with
-# exc_info=True. Silence is correct only in a helper whose contract is to
-# report failure through its return value.
+"""Configure the package logger and escape terminal controls in text bound for it."""
 
 from __future__ import annotations
 
 import logging
+import re
 import sys
+from typing import TextIO
 
-_FORMAT = "%(asctime)s %(levelname)-8s %(name)s - %(message)s"
-_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+_CONTROLS_BUT_TAB = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 
 
-class _CurrentStderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
-    """A stderr handler that re-resolves the stream on every record."""
+def escape_controls(text: str) -> str:
+    """Return text with every control character except tab as its Python escape."""
+    return _CONTROLS_BUT_TAB.sub(
+        lambda control: control.group().encode("unicode_escape").decode("ascii"), text
+    )
+
+
+class _EscapingFormatter(logging.Formatter):
+    """A formatter that escapes the message and the traceback lines, keeping breaks."""
+
+    def formatMessage(self, record: logging.LogRecord) -> str:  # noqa: N802
+        """Format the record's line with every control character but tab escaped."""
+        return escape_controls(super().formatMessage(record))
+
+    def formatException(self, ei: logging._SysExcInfoType) -> str:  # noqa: N802
+        """Format the traceback with each of its lines escaped."""
+        return _escape_lines(super().formatException(ei))
+
+    def formatStack(self, stack_info: str) -> str:  # noqa: N802
+        """Format the stack with each of its lines escaped."""
+        return _escape_lines(super().formatStack(stack_info))
+
+
+def _escape_lines(text: str) -> str:
+    """Return text with the controls of each line escaped and its line breaks kept."""
+    return "\n".join(escape_controls(line) for line in text.split("\n"))
+
+
+class _CurrentStderrHandler(logging.StreamHandler[TextIO]):
+    """A handler that follows sys.stderr, which the progress bar swaps for a proxy."""
 
     def emit(self, record: logging.LogRecord) -> None:
         """Write the record to whatever sys.stderr is at this moment."""
-        # The progress bar puts a Rich live region on stderr and swaps sys.stderr
-        # for a proxy while it is up. Logging is configured long before that, so a
-        # handler holding the stream it was built with writes past the proxy and
-        # lands inside the region: the bars are repainted below the log line and
-        # the whole block appears twice. Re-resolving sends the record through the
-        # proxy, which prints it above the bars and leaves them in place.
         self.stream = sys.stderr
         super().emit(record)
 
 
 def setup_logging(level: int = logging.WARNING) -> None:
-    """Configure a stderr handler on the pyrsistencesniper logger."""
-    logger = logging.getLogger("pyrsistencesniper")
-    logger.setLevel(level)
-
-    for handler in logger.handlers[:]:
-        logger.removeHandler(handler)
-
+    """Send package records at this level and up to stderr, replacing any handler."""
+    package_logger = logging.getLogger("pyrsistencesniper")
+    package_logger.setLevel(level)
+    for stale_handler in package_logger.handlers[:]:
+        package_logger.removeHandler(stale_handler)
     handler = _CurrentStderrHandler()
-    handler.setFormatter(logging.Formatter(_FORMAT, datefmt=_DATE_FORMAT))
-    logger.addHandler(handler)
+    handler.setFormatter(
+        _EscapingFormatter(
+            "%(asctime)s %(levelname)-8s %(name)s - %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+    package_logger.addHandler(handler)

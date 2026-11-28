@@ -9,7 +9,7 @@ from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.registry import RegistryNode
-from pyrsistencesniper.windows.sam import USERS_PATH, dword_at, user_rid_nodes
+from pyrsistencesniper.windows.sam import USERS_KEY, dword_at, rid_subkeys
 
 _F_VALUE_RID_OFFSET = 0x30
 
@@ -23,39 +23,37 @@ class RidHijacking(WindowsPlugin):
         technique="RID Hijacking",
         mitre_id="T1098",
         description=(
-            "RID Hijacking rewrites the binary F value in the SAM hive to "
-            "change an account's effective RID. A subkey RID that disagrees "
-            "with the F value RID (usually set to 500, Administrator) grants "
-            "admin privileges to a low-privilege account. The Suborner technique "
+            "RID hijacking rewrites the RID stored in an account's binary F value "
+            "in the SAM. Windows builds the account's logon token from that RID, "
+            "so its sessions carry the identity of the account the RID names, "
+            "usually the built-in Administrator (500). The Suborner technique "
             "gives its hidden account RID 500 the same way."
         ),
     )
 
     def run(self) -> list[Finding]:
         """Report every account whose F value RID differs from its subkey RID."""
-        users_tree = self.context.machine_key("SAM", USERS_PATH)
-        if users_tree is None:
+        users = self.context.machine_key("SAM", USERS_KEY)
+        if users is None:
             return []
-
         return [
             self.make_finding(
-                path=f"HKLM\\{USERS_PATH}\\{subkey_name}\\F",
+                path=f_value_path,
                 value=(
-                    f"RID mismatch: subkey=0x{subkey_rid:X} "
-                    f"({subkey_rid}), F value=0x{f_value_rid:X} ({f_value_rid})"
+                    f"RID mismatch: subkey=0x{subkey_rid:X} ({subkey_rid}), "
+                    f"F value=0x{f_value_rid:X} ({f_value_rid})"
                 ),
                 access=AccessLevel.SYSTEM,
                 command="",
             )
-            for subkey_name, subkey_rid, f_value_rid in self._account_rids(users_tree)
+            for f_value_path, subkey_rid, f_value_rid in self._account_rids(users)
             if f_value_rid != subkey_rid
         ]
 
-    # An account whose F value holds no RID cannot be compared, so it is
-    # recorded as an artifact the check could not read.
-    def _account_rids(self, users_tree: RegistryNode) -> Iterator[tuple[str, int, int]]:
-        """Yield (subkey name, subkey RID, F value RID) for every readable user key."""
-        for subkey_name, subkey_rid, user_node in user_rid_nodes(users_tree):
+    def _account_rids(self, users: RegistryNode) -> Iterator[tuple[str, int, int]]:
+        """Yield each account's F value path and RIDs, recording an F without a RID."""
+        for subkey_name, subkey_rid, user_node in rid_subkeys(users):
+            f_value_path = rf"HKLM\SAM\{USERS_KEY}\{subkey_name}\F"
             f_value = user_node.get("F")
             f_value_rid = (
                 dword_at(f_value, _F_VALUE_RID_OFFSET)
@@ -65,8 +63,8 @@ class RidHijacking(WindowsPlugin):
             if f_value_rid is None:
                 record_artifact_failure(
                     self.definition.id,
-                    rf"HKLM\{USERS_PATH}\{subkey_name}\F",
+                    f_value_path,
                     "value is missing or too short to hold the account's RID",
                 )
                 continue
-            yield subkey_name, subkey_rid, f_value_rid
+            yield f_value_path, subkey_rid, f_value_rid

@@ -1,4 +1,4 @@
-"""Detect Office Test DLL persistence (T1137.002)."""
+"""Office Test: the DLL the Special\\Perf key makes every Office application load."""
 
 from __future__ import annotations
 
@@ -18,8 +18,9 @@ class OfficeTestDll(WindowsPlugin):
         mitre_id="T1137.002",
         description=(
             "The undocumented Office Test\\Special\\Perf key names a DLL Office "
-            "applications load at startup; 32-bit Office reads the WoW64 copy. Office "
-            "does not create the key by default."
+            "applications load at startup, and 32-bit Office reads the machine key's "
+            "Wow6432Node copy. The key exists only where something other than Office "
+            "created it."
         ),
         targets=(
             RegistryTarget(

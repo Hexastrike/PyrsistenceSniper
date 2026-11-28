@@ -15,12 +15,11 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _MACHINE_KEY = r"ControlSet001\Control\Session Manager\Environment"
-_MACHINE_PATH = r"HKLM\SYSTEM\ControlSet001\Control\Session Manager\Environment"
-_USER_KEY = "Environment"
+_MACHINE_PATH = rf"HKLM\SYSTEM\{_MACHINE_KEY}"
 
 
 def test_machine_variables_are_reported_as_system(tmp_path: Path) -> None:
-    """Both variables of the machine Environment key are rows; PATH is not."""
+    """Both variables of the machine Environment key are rows, and PATH is left out."""
     plugin = make_plugin(AppDomainManagerInjection, tmp_path)
     setup_keys(
         plugin,
@@ -41,12 +40,12 @@ def test_machine_variables_are_reported_as_system(tmp_path: Path) -> None:
         (finding.path, finding.value, finding.access_gained) for finding in findings
     ] == [
         (
-            _MACHINE_PATH + r"\APPDOMAIN_MANAGER_ASM",
+            rf"{_MACHINE_PATH}\APPDOMAIN_MANAGER_ASM",
             "EvilAssembly, Version=1.0.0.0",
             AccessLevel.SYSTEM,
         ),
         (
-            _MACHINE_PATH + r"\APPDOMAIN_MANAGER_TYPE",
+            rf"{_MACHINE_PATH}\APPDOMAIN_MANAGER_TYPE",
             "Evil.Manager",
             AccessLevel.SYSTEM,
         ),
@@ -61,8 +60,11 @@ def test_user_variables_are_reported_for_their_owner(tmp_path: Path) -> None:
     setup_keys(
         plugin,
         {
-            _USER_KEY: make_node(
-                values={"APPDOMAIN_MANAGER_ASM": "EvilAssembly", "TEMP": r"C:\Temp"}
+            "Environment": make_node(
+                values={
+                    "APPDOMAIN_MANAGER_ASM": "EvilAssembly, Version=1.0.0.0",
+                    "TEMP": r"C:\Temp",
+                }
             )
         },
     )
@@ -74,7 +76,7 @@ def test_user_variables_are_reported_for_their_owner(tmp_path: Path) -> None:
     ] == [
         (
             r"HKU\alice\Environment\APPDOMAIN_MANAGER_ASM",
-            "EvilAssembly",
+            "EvilAssembly, Version=1.0.0.0",
             AccessLevel.USER,
         )
     ]

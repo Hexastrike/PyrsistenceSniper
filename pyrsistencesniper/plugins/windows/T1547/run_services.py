@@ -17,8 +17,9 @@ class RunServices(WindowsPlugin):
         technique="RunServices (Legacy)",
         mitre_id="T1547.001",
         description=(
-            "RunServices is a deprecated Win9x-era auto-start key, empty on a clean "
-            "system."
+            "Windows 9x started the programs under RunServices at every boot, before "
+            "logon. Windows NT and later leave the key unread, and a clean system "
+            "keeps it empty."
         ),
         targets=(
             RegistryTarget(
@@ -38,8 +39,9 @@ class RunServicesOnce(WindowsPlugin):
         technique="RunServicesOnce (Legacy)",
         mitre_id="T1547.001",
         description=(
-            "RunServicesOnce is a deprecated Win9x-era auto-start key, empty on a "
-            "clean system."
+            "Windows 9x started the programs under RunServicesOnce at the next boot, "
+            "before logon. Windows NT and later leave the key unread, and a clean "
+            "system keeps it empty."
         ),
         targets=(
             RegistryTarget(

@@ -7,6 +7,11 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
+_APPDOMAIN_MANAGER_VARIABLES: tuple[str, ...] = (
+    "APPDOMAIN_MANAGER_ASM",
+    "APPDOMAIN_MANAGER_TYPE",
+)
+
 
 @register_plugin
 class AppDomainManagerInjection(WindowsPlugin):
@@ -18,18 +23,18 @@ class AppDomainManagerInjection(WindowsPlugin):
         mitre_id="T1574.014",
         description=(
             "APPDOMAIN_MANAGER_ASM and APPDOMAIN_MANAGER_TYPE environment variables "
-            "make the .NET CLR load a custom AppDomainManager assembly before a .NET "
-            "application's own code runs."
+            "make the .NET Framework CLR load a custom AppDomainManager assembly "
+            "before a .NET Framework application's own code runs."
         ),
         targets=(
             RegistryTarget(
                 path=r"SYSTEM\{controlset}\Control\Session Manager\Environment",
-                values=("APPDOMAIN_MANAGER_ASM", "APPDOMAIN_MANAGER_TYPE"),
+                values=_APPDOMAIN_MANAGER_VARIABLES,
                 scope=HiveScope.HKLM,
             ),
             RegistryTarget(
-                path=r"Environment",
-                values=("APPDOMAIN_MANAGER_ASM", "APPDOMAIN_MANAGER_TYPE"),
+                path="Environment",
+                values=_APPDOMAIN_MANAGER_VARIABLES,
                 scope=HiveScope.HKU,
             ),
         ),

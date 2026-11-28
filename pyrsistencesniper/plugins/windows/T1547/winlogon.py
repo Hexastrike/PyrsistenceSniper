@@ -1,34 +1,35 @@
-"""Detection for the Winlogon logon-helper registry surface (T1547.004)."""
+"""Winlogon helper values: the programs and DLLs set under the Winlogon key."""
 
 from __future__ import annotations
-
-from dataclasses import replace
 
 from pyrsistencesniper.core.models import CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
-from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
+from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget, read_targets
+
+_WINLOGON_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
 
 
-# Splitting is not cosmetic. The shipped Userinit is written "userinit.exe," and
-# the trailing comma stops the whole value from resolving, so the legitimate
-# default would be reported unsigned on every host. A program appended after a
-# comma, as in "explorer.exe, C:\evil.exe", would never be inspected at all.
-class _CommaSeparatedWinlogonValue(WindowsPlugin):
-    """Base for Winlogon values Windows itself parses as a comma-delimited list."""
+def _listed_programs(program_list: str) -> list[str]:
+    """Return the programs a comma-delimited list names, blank entries left out."""
+    programs = (program.strip() for program in program_list.split(","))
+    return [program for program in programs if program]
+
+
+class ProgramListPlugin(WindowsPlugin):
+    """Base of the checks whose registry value is a comma-delimited list of programs."""
 
     def run(self) -> list[Finding]:
-        """Emit one finding per component so each resolves on its own merits."""
+        """Report each program of the list as a row of its own, so each one resolves."""
         return [
-            replace(finding, value=component.strip())
-            for finding in super().run()
-            for component in finding.value.split(",")
-            if component.strip()
+            self.make_finding(path=hit.path, value=program, access=hit.access)
+            for hit in read_targets(self.definition.targets, self.context)
+            for program in _listed_programs(hit.value)
         ]
 
 
 @register_plugin
-class WinlogonShell(_CommaSeparatedWinlogonValue):
+class WinlogonShell(ProgramListPlugin):
     """Reports each program the Winlogon Shell value starts after authentication."""
 
     definition = CheckDefinition(
@@ -41,7 +42,7 @@ class WinlogonShell(_CommaSeparatedWinlogonValue):
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                path=_WINLOGON_KEY,
                 values="Shell",
                 scope=HiveScope.BOTH,
             ),
@@ -50,7 +51,7 @@ class WinlogonShell(_CommaSeparatedWinlogonValue):
 
 
 @register_plugin
-class WinlogonUserinit(_CommaSeparatedWinlogonValue):
+class WinlogonUserinit(ProgramListPlugin):
     """Reports each program the Winlogon Userinit value runs after authentication."""
 
     definition = CheckDefinition(
@@ -63,7 +64,7 @@ class WinlogonUserinit(_CommaSeparatedWinlogonValue):
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                path=_WINLOGON_KEY,
                 values="Userinit",
                 scope=HiveScope.BOTH,
             ),
@@ -85,7 +86,7 @@ class WinlogonMPNotify(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                path=_WINLOGON_KEY,
                 values="mpnotify",
                 scope=HiveScope.HKLM,
             ),
@@ -95,20 +96,20 @@ class WinlogonMPNotify(WindowsPlugin):
 
 @register_plugin
 class WinlogonNotifyPackages(WindowsPlugin):
-    """Reports the DllName of every Winlogon Notify notification package."""
+    """Reports the DllName of every package subkey of the Winlogon Notify key."""
 
     definition = CheckDefinition(
         id="winlogon_notify_packages",
         technique="Winlogon Notify Packages",
         mitre_id="T1547.004",
         description=(
-            "Each subkey of Winlogon\\Notify registers a DllName that "
-            "Winlogon loads into its own process and calls on logon, "
-            "logoff, lock and unlock events, running as SYSTEM."
+            "Up to Windows Server 2003, Winlogon loads each Winlogon\\Notify subkey's "
+            "DllName into its SYSTEM process and calls it on logon, logoff, lock and "
+            "unlock. Windows Vista and later load none of these notification packages."
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Notify",
+                path=rf"{_WINLOGON_KEY}\Notify",
                 values="DllName",
                 scope=HiveScope.HKLM,
                 recurse=True,
@@ -118,30 +119,30 @@ class WinlogonNotifyPackages(WindowsPlugin):
 
 
 @register_plugin
-class WinlogonAppSetup(_CommaSeparatedWinlogonValue):
-    """Reports each program the Winlogon AppSetup value runs at interactive logon."""
+class WinlogonAppSetup(ProgramListPlugin):
+    """Reports each AppSetup program userinit.exe runs at logon under TSAppCompat."""
 
     definition = CheckDefinition(
         id="winlogon_appsetup",
         technique="Winlogon AppSetup",
         mitre_id="T1547.004",
         description=(
-            "AppSetup holds a comma-delimited list of programs Winlogon "
-            "runs in the SYSTEM context at every interactive logon, "
-            "before the shell starts."
+            "AppSetup holds a comma-delimited list of programs userinit.exe runs in "
+            "the user's session at logon when Terminal Server application "
+            "compatibility (TSAppCompat) is on."
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                path=_WINLOGON_KEY,
                 values="AppSetup",
-                scope=HiveScope.HKLM,
+                scope=HiveScope.BOTH,
             ),
         ),
     )
 
 
 @register_plugin
-class WinlogonSystem(_CommaSeparatedWinlogonValue):
+class WinlogonSystem(ProgramListPlugin):
     """Reports each program the Winlogon System value starts at initialization."""
 
     definition = CheckDefinition(
@@ -155,7 +156,7 @@ class WinlogonSystem(_CommaSeparatedWinlogonValue):
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                path=_WINLOGON_KEY,
                 values="System",
                 scope=HiveScope.HKLM,
             ),
@@ -177,9 +178,9 @@ class WinlogonTaskman(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                path=_WINLOGON_KEY,
                 values="Taskman",
-                scope=HiveScope.BOTH,
+                scope=HiveScope.HKLM,
             ),
         ),
     )
@@ -187,19 +188,19 @@ class WinlogonTaskman(WindowsPlugin):
 
 @register_plugin
 class WinlogonVMApplet(WindowsPlugin):
-    """Reports the program the VMApplet value runs when virtual memory runs out."""
+    """Reports the program userinit.exe runs from VMApplet to repair the paging file."""
 
     definition = CheckDefinition(
         id="winlogon_vmapplet",
         technique="Winlogon VMApplet",
         mitre_id="T1547.004",
         description=(
-            "VMApplet names the program Winlogon runs, as SYSTEM, when the system runs "
-            "out of virtual memory."
+            "VMApplet names the program userinit.exe runs in the user's session at "
+            "logon when Windows started with a temporary paging file."
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                path=_WINLOGON_KEY,
                 values="VMApplet",
                 scope=HiveScope.HKLM,
             ),
@@ -223,7 +224,7 @@ class WinlogonGinaDll(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                path=_WINLOGON_KEY,
                 values="GinaDLL",
                 scope=HiveScope.HKLM,
             ),

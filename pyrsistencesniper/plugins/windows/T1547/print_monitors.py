@@ -7,6 +7,12 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
+_SPOOLER_ENVIRONMENTS: tuple[str, ...] = (
+    "Windows x64",
+    "Windows NT x86",
+    "Windows ARM64",
+)
+
 
 @register_plugin
 class PrintMonitors(WindowsPlugin):
@@ -34,34 +40,27 @@ class PrintMonitors(WindowsPlugin):
 
 @register_plugin
 class PrintProcessors(WindowsPlugin):
-    """Reports the Driver DLL of every x64 and x86 print processor."""
+    """Reports the Driver DLL of every x64, x86 and ARM64 print processor."""
 
     definition = CheckDefinition(
         id="print_processors",
         technique="Print Processors",
         mitre_id="T1547.012",
         description=(
-            "Print processor DLLs are loaded by the Print Spooler service at startup, "
-            "as SYSTEM. The only default print processor is winprint (winprint.dll)."
+            "The Print Spooler service loads at startup, as SYSTEM, the print "
+            "processor DLLs of the environment that matches its architecture, such as "
+            "Windows x64. The only default print processor is winprint (winprint.dll)."
         ),
-        targets=(
+        targets=tuple(
             RegistryTarget(
                 path=(
-                    r"SYSTEM\{controlset}\Control\Print"
-                    r"\Environments\Windows x64\Print Processors"
+                    rf"SYSTEM\{{controlset}}\Control\Print\Environments\{environment}"
+                    r"\Print Processors"
                 ),
                 values="Driver",
                 scope=HiveScope.HKLM,
                 recurse=True,
-            ),
-            RegistryTarget(
-                path=(
-                    r"SYSTEM\{controlset}\Control\Print\Environments"
-                    r"\Windows NT x86\Print Processors"
-                ),
-                values="Driver",
-                scope=HiveScope.HKLM,
-                recurse=True,
-            ),
+            )
+            for environment in _SPOOLER_ENVIRONMENTS
         ),
     )

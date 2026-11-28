@@ -6,6 +6,8 @@ from pathlib import Path
 
 from pyrsistencesniper.posix.bodyfile import Bodyfile
 
+_RECORDED_TIME = 1_750_000_000
+
 
 def make_tree(root: Path, files: dict[str, str]) -> Path:
     """Write files under a root, keyed by their path relative to it."""
@@ -21,9 +23,9 @@ def body_line(
     mode: str = "-rw-r--r--",
     *,
     target: str = "",
-    modified: int = 1_750_000_000,
-    changed: int = 1_750_000_000,
-    born: int = 1_750_000_000,
+    modified: int = _RECORDED_TIME,
+    changed: int = _RECORDED_TIME,
+    born: int = _RECORDED_TIME,
 ) -> str:
     """Return one bodyfile line in the form UAC and find-based tools write."""
     name = f"{path} -> {target}" if target else path

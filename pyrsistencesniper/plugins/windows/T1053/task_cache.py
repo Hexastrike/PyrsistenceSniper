@@ -1,4 +1,4 @@
-"""Detect scheduled tasks whose TaskCache registrations disagree with each other."""
+"""Detect scheduled tasks whose TaskCache keys disagree or hide them (T1053.005)."""
 
 from __future__ import annotations
 
@@ -21,205 +21,189 @@ from pyrsistencesniper.windows.paths import (
 )
 from pyrsistencesniper.windows.registry import RegistryNode, registry_value_to_str
 
-_TASK_CACHE_TREE = r"Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree"
-_TASK_CACHE_TASKS = r"Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tasks"
-
-_NO_TASK_FILE = "no task XML file under System32\\Tasks"
-_NO_SECURITY_DESCRIPTOR = (
-    "no SD value on its TaskCache\\Tree key, which hides the task from "
-    "schtasks.exe and the Task Scheduler UI while it keeps running"
-)
-_NO_TASKS_ENTRY = "no TaskCache\\Tasks key for its Id"
-_NO_TREE_ENTRY = "no TaskCache\\Tree key registering its GUID"
-
-_TARRASK_REFERENCE = (
-    "https://www.microsoft.com/en-us/security/blog/2022/04/12/"
-    "tarrask-malware-uses-scheduled-task-defense-evasion/"
-)
+_SOFTWARE_HIVE = "SOFTWARE"
+_TASK_CACHE_KEY = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache"
+_TREE_KEY = f"{_TASK_CACHE_KEY}\\Tree"
+_TASKS_KEY = f"{_TASK_CACHE_KEY}\\Tasks"
+_TREE_REPORT_KEY = f"HKLM\\{_SOFTWARE_HIVE}\\{_TREE_KEY}"
+_TASKS_REPORT_KEY = f"HKLM\\{_SOFTWARE_HIVE}\\{_TASKS_KEY}"
 
 
 @dataclass(frozen=True, slots=True)
 class _TreeEntry:
-    """One TaskCache\\Tree key that registers a task, as read from the hive."""
+    """A TaskCache\\Tree key that registers a task, read from the hive."""
 
-    registry_path: str
+    report_key: str
     task_path: str
     task_id: str
+    tasks_key_name: str
     has_security_descriptor: bool
 
 
 def _tree_entries(
-    node: RegistryNode, registry_path: str = _TASK_CACHE_TREE, task_folder: str = ""
+    folder: RegistryNode,
+    folder_report_key: str = _TREE_REPORT_KEY,
+    folder_task_path: str = "",
 ) -> Iterator[_TreeEntry]:
-    """Yield every key below TaskCache\\Tree that registers a task, folders walked."""
-    for subkey_name, child in node.children():
-        child_registry_path = f"{registry_path}\\{subkey_name}"
-        task_path = f"{task_folder}\\{subkey_name}" if task_folder else subkey_name
-        task_id = child.get("Id")
-        if task_id is not None:
+    """Yield every key below a TaskCache\\Tree folder that registers a task."""
+    for name, key in folder.children():
+        report_key = f"{folder_report_key}\\{name}"
+        task_path = f"{folder_task_path}\\{name}" if folder_task_path else name
+        stored_id = key.get("Id")
+        if stored_id is not None:
+            task_id = registry_value_to_str(stored_id) or ""
+            descriptor = key.get("SD")
             yield _TreeEntry(
-                registry_path=child_registry_path,
+                report_key=report_key,
                 task_path=task_path,
-                task_id=registry_value_to_str(task_id) or "",
-                has_security_descriptor=bool(child.get("SD")),
+                task_id=task_id,
+                tasks_key_name=stored_id if isinstance(stored_id, str) else task_id,
+                has_security_descriptor=descriptor not in (None, b"", "", []),
             )
-        yield from _tree_entries(child, child_registry_path, task_path)
+        yield from _tree_entries(key, report_key, task_path)
 
 
-def _describe(task_path: str, anomalies: list[str]) -> str:
-    """Render the inconsistencies found for one task as the report's description."""
-    return f"Scheduled task \\{task_path} has {'; '.join(anomalies)}."
+def _relative_task_path(task_path: str) -> PureWindowsPath:
+    """Return a task path relative to System32\\Tasks, leading separators dropped."""
+    return PureWindowsPath(task_path.replace("/", "\\").lstrip("\\"))
 
 
-# The name comes from the registry and is attacker controlled. One that is
-# absolute or climbs out of the Tasks directory names no task file there, so it
-# is refused on its text and never looked for on the analyst's own filesystem.
-def _task_file_path(task_name: str) -> str | None:
-    """Return the image path of a task's XML file, or None if the name leaves Tasks."""
-    relative = PureWindowsPath(task_name.replace("/", "\\").lstrip("\\"))
-    if relative.drive or relative.is_absolute() or ".." in relative.parts:
-        return None
-    image_path = f"{TASKS_DIRECTORY}\\{relative}"
-    return image_path if is_representable_windows_path(image_path) else None
-
-
-def _disk_task_name(guid_node: RegistryNode | None, fallback: str) -> str:
-    """Return the name a task's file is stored under, from its TaskCache\\Tasks key."""
-    path_value = guid_node.get("Path") if guid_node is not None else None
-    if path_value and isinstance(path_value, str):
-        return path_value.lstrip("\\")
+def _task_path(task_key: RegistryNode | None, fallback: str) -> str:
+    """Return the task path a TaskCache\\Tasks key's Path names, else the fallback."""
+    recorded = None if task_key is None else task_key.get("Path")
+    if isinstance(recorded, str) and _relative_task_path(recorded).parts:
+        return recorded.lstrip("\\")
     return fallback
 
 
-# The ghost_task allow rule in windows/profile.yaml covering the
-# Microsoft\Windows and Microsoft\OneCore task folders is load-bearing: removing
-# it once produced 32 false positives on a clean, fully patched Windows 11.
+def _task_file_path(task_path: str) -> str | None:
+    """Return the image path of a task's XML file, None for an impossible one."""
+    relative = _relative_task_path(task_path)
+    if relative.drive or ".." in relative.parts:
+        return None
+    file_path = f"{TASKS_DIRECTORY}\\{relative}"
+    return file_path if is_representable_windows_path(file_path) else None
+
+
+class _TaskCacheCheck(WindowsPlugin):
+    """Base for the checks that report a scheduled task by one of its TaskCache keys."""
+
+    def _task_finding(
+        self, report_key: str, task_id: str, task_path: str, anomalies: list[str]
+    ) -> Finding:
+        """Report a TaskCache key of a task, described by the anomalies found on it."""
+        return self.make_finding(
+            path=report_key,
+            value=task_id,
+            access=AccessLevel.SYSTEM,
+            description=f"Scheduled task \\{task_path} has {'; '.join(anomalies)}.",
+            command="",
+            time_evidence=task_event_evidence(task_path),
+        )
+
+
 @register_plugin
-class GhostTask(WindowsPlugin):
-    """Flags TaskCache entries that disagree with the task's other registrations."""
+class GhostTask(_TaskCacheCheck):
+    """Reports TaskCache keys that lack another part of their task's registration."""
 
     definition = CheckDefinition(
         id="ghost_task",
         technique="Ghost Scheduled Task",
         mitre_id="T1053.005",
         description=(
-            "A scheduled task registers itself three times: a TaskCache\\Tree key, a "
-            "TaskCache\\Tasks key and an XML file under System32\\Tasks. A Tree key "
-            "with no XML file keeps running while schtasks.exe and the Task Scheduler "
-            "UI cannot show what it does, and a Tree or Tasks key missing its "
-            "counterpart is the residue of a partially planted or partially deleted "
-            "task."
+            "The Task Scheduler registers a task in three places: a TaskCache\\Tree "
+            "key, a TaskCache\\Tasks key and an XML file under System32\\Tasks. A "
+            "task with a Tree key and no XML file keeps running while schtasks.exe "
+            "and the Task Scheduler UI lack the definition that says what it does, "
+            "and a Tree or Tasks key missing its counterpart is the residue of a "
+            "partially planted or partially deleted task."
         ),
     )
 
     def run(self) -> list[Finding]:
-        """Report every TaskCache entry that disagrees with its own other halves."""
-        tree = self.context.machine_key("SOFTWARE", _TASK_CACHE_TREE)
+        """Report every TaskCache key whose task lacks its XML file or another key."""
+        tree = self.context.machine_key(_SOFTWARE_HIVE, _TREE_KEY)
         if tree is None:
             return []
-
-        tasks_tree = self.context.machine_key("SOFTWARE", _TASK_CACHE_TASKS)
+        tasks = self.context.machine_key(_SOFTWARE_HIVE, _TASKS_KEY)
         files_collected = self._task_files_collected()
-        tree_entries = list(_tree_entries(tree))
-
+        entries = list(_tree_entries(tree))
         findings = [
             finding
-            for entry in tree_entries
-            if (finding := self._tree_finding(entry, tasks_tree, files_collected))
+            for entry in entries
+            if (finding := self._tree_finding(entry, tasks, files_collected))
         ]
-        findings.extend(self._unregistered_task_findings(tasks_tree, tree_entries))
+        if tasks is not None:
+            findings.extend(self._unregistered_task_findings(tasks, entries))
         return findings
 
-    # Without the directory every task would look like a ghost. Only the file
-    # comparison is given up, so a collection of hives alone is still compared
-    # key against key. A hive scanned on its own never had the directory, so
-    # there its absence is not coverage the scan lost.
     def _task_files_collected(self) -> bool:
-        """Report whether the image holds the Tasks directory, recording when not."""
-        tasks_root = self.filesystem.resolve(TASKS_DIRECTORY)
-        if tasks_root is not None and safe_is_dir(tasks_root):
+        """Report whether the image holds the Tasks directory, a lost one recorded."""
+        tasks_directory = self.filesystem.resolve(TASKS_DIRECTORY)
+        if tasks_directory is not None and safe_is_dir(tasks_directory):
             return True
         if not self.context.standalone:
             record_artifact_failure(
                 self.definition.id,
                 TASKS_DIRECTORY,
-                "directory is not in the collection, so no task was compared with "
-                "its XML file",
+                "directory is missing from the collection or unreadable, so no task "
+                "was compared with its XML file",
             )
         return False
 
     def _tree_finding(
-        self, entry: _TreeEntry, tasks_tree: RegistryNode | None, files_collected: bool
+        self, entry: _TreeEntry, tasks: RegistryNode | None, files_collected: bool
     ) -> Finding | None:
-        """Build one finding naming every inconsistency this Tree entry carries."""
-        guid_node = tasks_tree.child(entry.task_id) if tasks_tree is not None else None
-
+        """Report a task key of TaskCache\\Tree that lacks its XML file or Tasks key."""
+        task_key = None if tasks is None else tasks.child(entry.tasks_key_name)
         anomalies: list[str] = []
         if files_collected and self._lacks_task_file(
-            _disk_task_name(guid_node, entry.task_path)
+            _task_path(task_key, entry.task_path)
         ):
-            anomalies.append(_NO_TASK_FILE)
-        # A Tasks subtree the scan never loaded says nothing about any single Id.
-        if tasks_tree is not None and guid_node is None:
-            anomalies.append(_NO_TASKS_ENTRY)
+            anomalies.append("no task XML file under System32\\Tasks")
+        if tasks is not None and task_key is None:
+            anomalies.append("no TaskCache\\Tasks key for its Id")
         if not anomalies:
             return None
-
-        return self.make_finding(
-            path=f"HKLM\\SOFTWARE\\{entry.registry_path}",
-            value=entry.task_id,
-            access=AccessLevel.SYSTEM,
-            description=_describe(entry.task_path, anomalies),
-            time_evidence=task_event_evidence(entry.task_path),
+        return self._task_finding(
+            entry.report_key, entry.task_id, entry.task_path, anomalies
         )
 
-    # A task file the scan could not look at is recorded as lost coverage and
-    # the task is left unaccused. That includes a name the image lookup would
-    # alter, since it trims spaces and double quotes off the ends of a path
-    # and would look for another file.
-    def _lacks_task_file(self, task_name: str) -> bool:
-        """Report whether a task is known to have no XML file under Tasks."""
-        image_path = _task_file_path(task_name)
-        if image_path is None:
+    def _lacks_task_file(self, task_path: str) -> bool:
+        """Report whether the image lacks a task's XML file, recording when unknown."""
+        file_path = _task_file_path(task_path)
+        if file_path is None:
             return True
-        addressable = image_relative_path(image_path) == image_path
-        present = self.filesystem.exists(image_path) if addressable else None
+        lookup_keeps_name = image_relative_path(file_path) == file_path
+        present = self.filesystem.exists(file_path) if lookup_keeps_name else None
         if present is None:
             record_artifact_failure(
                 self.definition.id,
-                image_path,
+                file_path,
                 "could not tell whether the task XML file exists",
             )
         return present is False
 
     def _unregistered_task_findings(
-        self, tasks_tree: RegistryNode | None, tree_entries: list[_TreeEntry]
+        self, tasks: RegistryNode, entries: list[_TreeEntry]
     ) -> list[Finding]:
-        """Report TaskCache\\Tasks GUIDs that no TaskCache\\Tree key registers."""
-        if tasks_tree is None:
-            return []
-
-        registered_ids = {entry.task_id.lower() for entry in tree_entries}
-        findings: list[Finding] = []
-        for guid_name, guid_node in tasks_tree.children():
-            if guid_name.lower() in registered_ids:
-                continue
-            task_path = _disk_task_name(guid_node, guid_name)
-            findings.append(
-                self.make_finding(
-                    path=f"HKLM\\SOFTWARE\\{_TASK_CACHE_TASKS}\\{guid_name}",
-                    value=guid_name,
-                    access=AccessLevel.SYSTEM,
-                    description=_describe(task_path, [_NO_TREE_ENTRY]),
-                    time_evidence=task_event_evidence(task_path),
-                )
+        """Report the TaskCache\\Tasks keys whose Id no TaskCache\\Tree key names."""
+        registered = {tasks.child(entry.tasks_key_name) for entry in entries}
+        return [
+            self._task_finding(
+                f"{_TASKS_REPORT_KEY}\\{task_id}",
+                task_id,
+                _task_path(task_key, task_id),
+                ["no TaskCache\\Tree key registering its GUID"],
             )
-        return findings
+            for task_id, task_key in tasks.children()
+            if task_key not in registered
+        ]
 
 
 @register_plugin
-class HiddenScheduledTask(WindowsPlugin):
-    """Flags TaskCache\\Tree keys whose security descriptor has been deleted."""
+class HiddenScheduledTask(_TaskCacheCheck):
+    """Reports TaskCache\\Tree task keys whose security descriptor has been deleted."""
 
     definition = CheckDefinition(
         id="hidden_scheduled_task",
@@ -232,22 +216,27 @@ class HiddenScheduledTask(WindowsPlugin):
             "stop listing it. Every Tree key that registers a task carries an SD, so "
             "an absent or empty one was deleted."
         ),
-        references=(_TARRASK_REFERENCE,),
+        references=(
+            "https://www.microsoft.com/en-us/security/blog/2022/04/12/"
+            "tarrask-malware-uses-scheduled-task-defense-evasion/",
+        ),
     )
 
     def run(self) -> list[Finding]:
-        """Report every TaskCache\\Tree key that registers a task but has no SD."""
-        tree = self.context.machine_key("SOFTWARE", _TASK_CACHE_TREE)
+        """Report every task key of TaskCache\\Tree whose SD is absent or empty."""
+        tree = self.context.machine_key(_SOFTWARE_HIVE, _TREE_KEY)
         if tree is None:
             return []
-
         return [
-            self.make_finding(
-                path=f"HKLM\\SOFTWARE\\{entry.registry_path}",
-                value=entry.task_id,
-                access=AccessLevel.SYSTEM,
-                description=_describe(entry.task_path, [_NO_SECURITY_DESCRIPTOR]),
-                time_evidence=task_event_evidence(entry.task_path),
+            self._task_finding(
+                entry.report_key,
+                entry.task_id,
+                entry.task_path,
+                [
+                    "no security descriptor on its TaskCache\\Tree key, which hides "
+                    "the task from schtasks.exe and the Task Scheduler UI while it "
+                    "keeps running"
+                ],
             )
             for entry in _tree_entries(tree)
             if not entry.has_security_descriptor

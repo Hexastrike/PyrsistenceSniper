@@ -10,7 +10,7 @@ from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
 @register_plugin
 class Screensaver(WindowsPlugin):
-    """Reports the screensaver binary each user has configured."""
+    """Reports the screensaver each user's Desktop key or Desktop policy key names."""
 
     definition = CheckDefinition(
         id="screensaver",
@@ -23,6 +23,11 @@ class Screensaver(WindowsPlugin):
         targets=(
             RegistryTarget(
                 path=r"Control Panel\Desktop",
+                values="SCRNSAVE.EXE",
+                scope=HiveScope.HKU,
+            ),
+            RegistryTarget(
+                path=r"Software\Policies\Microsoft\Windows\Control Panel\Desktop",
                 values="SCRNSAVE.EXE",
                 scope=HiveScope.HKU,
             ),

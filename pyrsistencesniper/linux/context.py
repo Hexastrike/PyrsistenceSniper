@@ -4,16 +4,12 @@ from __future__ import annotations
 
 import functools
 import logging
-import stat
+from collections.abc import Iterator
 from pathlib import Path
+from typing import NamedTuple
 
 from pyrsistencesniper.core import ledger
-from pyrsistencesniper.core.filesystem import (
-    io_path,
-    safe_is_dir,
-    safe_is_file,
-    safe_iterdir,
-)
+from pyrsistencesniper.core.filesystem import safe_is_dir, safe_is_file, safe_iterdir
 from pyrsistencesniper.core.models import (
     AccessLevel,
     Finding,
@@ -22,44 +18,45 @@ from pyrsistencesniper.core.models import (
 )
 from pyrsistencesniper.core.platform import Platform, ScanContext
 from pyrsistencesniper.core.timeline import timestamp
+from pyrsistencesniper.linux.accounts import (
+    ACCOUNTS_FILE,
+    MAX_ACCOUNT_BYTES,
+    first_entries,
+    passwd_accounts,
+)
 from pyrsistencesniper.linux.gtfobins import download_gtfobins
 from pyrsistencesniper.linux.resolver import LinuxResolver
 from pyrsistencesniper.linux.timeline import LinuxEvidence
 from pyrsistencesniper.posix.bodyfile import Bodyfile
 from pyrsistencesniper.posix.filesystem import PosixImage
-from pyrsistencesniper.posix.passwd import Account, parse_passwd
+from pyrsistencesniper.posix.passwd import Account, is_user_id
 
 logger = logging.getLogger(__name__)
 
-_ACCOUNTS_FILE = "/etc/passwd"
-_HOSTNAME = "/etc/hostname"
-_OS_MARKERS = ("etc/passwd", "etc/os-release", "usr/lib/os-release")
-_HOME_PARENTS = ("/home",)
-_ROOT_HOME = "/root"
+_LINUX_MARKERS = (ACCOUNTS_FILE, "/etc/os-release", "/usr/lib/os-release")
+_HOMES_DIRECTORY = "/home"
 _SUPERUSER = "root"
+_SUPERUSER_ID = 0
 _BODYFILE_NAMES = frozenset({"bodyfile", "bodyfile.txt"})
+_BODYFILE_SOURCE = "bodyfile"
 
-# Account databases are small text files; a larger one is not what it claims.
-_MAX_ACCOUNT_BYTES = 8 << 20
-_MAX_HOSTNAME_BYTES = 4096
+_NAME_FIELD = 0
+_HOME_FIELD = 5
+_IMAGE_ENCODING = "utf-8"
+_RAW_BYTE_ERRORS = "surrogateescape"
 
-_ACCOUNTS_LOST = (
-    "The account list was not read. Checks that walk each user's files "
-    "produced nothing, so their findings are missing."
-)
-_NO_PROGRAMS = "Programs were not collected"
-_NO_PROGRAMS_DETAIL = (
-    "This is a triage collection without the system's programs. A target "
-    "outside it could not be checked for existence, hashed or matched to a "
-    "package, so those columns are blank."
-)
+_MAX_HOSTNAME_FILE_BYTES = 4096
 
-_CHANGE_BASIS = (
-    "Set only from the modification time a bodyfile recorded for the file on "
-    "the host when the evidence was taken. The times of the collected copies "
-    "are never used, because extraction and repacking replace them."
-)
-_CHANGE_ARTIFACTS = "bodyfile"
+
+def _listed_accounts(text: str) -> Iterator[Account]:
+    """Yield the entry getpwnam returns for each name, spelled as read_text does."""
+    for fields, uid in first_entries(passwd_accounts(text)):
+        name = fields[_NAME_FIELD]
+        home = fields[_HOME_FIELD] if len(fields) > _HOME_FIELD else ""
+        spelled = name.encode(_IMAGE_ENCODING, _RAW_BYTE_ERRORS).decode(
+            _IMAGE_ENCODING, "backslashreplace"
+        )
+        yield Account(name=spelled, uid=uid, home=home)
 
 
 class LinuxContext(ScanContext):
@@ -79,23 +76,29 @@ class LinuxContext(ScanContext):
         self._resolver = LinuxResolver(filesystem)
         self._evidence = LinuxEvidence(filesystem)
 
-    # A file that is there and cannot be read whole is coverage the scan lost.
-    # Taking it for empty would let padding past the size limit hide whatever
-    # the file holds, with nothing in the report to say so.
-    def read_text(self, image_path: str, limit: int, check_id: str = "") -> str:
-        """Return a text file of the image, recording one that cannot be read."""
+    def read_text(self, image_path: str, limit: int, check_id: str) -> str:
+        """Return a file's text or empty, recording a file that fails to read whole."""
         try:
             return self.filesystem.read_text(image_path, limit) or ""
         except (OSError, ValueError) as error:
             ledger.record_artifact_failure(check_id, image_path, error)
             return ""
 
+    def read_bytes(self, image_path: str, limit: int, check_id: str) -> bytes:
+        """Return a file's bytes or empty, recording a file that fails to read whole."""
+        try:
+            return self.filesystem.read_bytes(image_path, limit) or b""
+        except (OSError, ValueError) as error:
+            ledger.record_artifact_failure(check_id, image_path, error)
+            return b""
+
     @functools.cached_property
     def hostname(self) -> str:
-        """Return the hostname, reading /etc/hostname if not overridden."""
+        """Return the hostname given, else the first entry /etc/hostname holds."""
         if self._hostname_override:
             return self._hostname_override
-        for line in self.read_text(_HOSTNAME, _MAX_HOSTNAME_BYTES).splitlines():
+        text = self.read_text("/etc/hostname", _MAX_HOSTNAME_FILE_BYTES, "hostname")
+        for line in text.splitlines():
             name = line.strip()
             if name and not name.startswith("#"):
                 return name
@@ -103,58 +106,66 @@ class LinuxContext(ScanContext):
 
     @functools.cached_property
     def _passwd(self) -> tuple[str, SourceStatus, str]:
-        """Return the account list's text and what became of reading it."""
+        """Return /etc/passwd, raw bytes kept, what became of reading it, the error."""
         try:
-            text = self.filesystem.read_text(_ACCOUNTS_FILE, _MAX_ACCOUNT_BYTES)
+            content = self.filesystem.read_bytes(ACCOUNTS_FILE, MAX_ACCOUNT_BYTES)
         except (OSError, ValueError) as error:
             return "", SourceStatus.OPEN_FAILED, ledger.describe_failure(error)
-        if text is None:
+        if content is None:
             return "", SourceStatus.NOT_COLLECTED, ""
+        text = content.decode(_IMAGE_ENCODING, _RAW_BYTE_ERRORS)
         return text, SourceStatus.OPENED, ""
 
     @functools.cached_property
     def accounts(self) -> tuple[Account, ...]:
-        """Return the listed accounts, then home directories nothing lists."""
-        # A home directory with no account entry belongs to a directory-service
-        # user or to an account that was deleted; its startup files still exist.
-        accounts = parse_passwd(self._passwd[0])
-        known_homes = {account.home.rstrip("/") for account in accounts}
-        candidates = [
-            f"{parent}/{name}"
-            for parent in _HOME_PARENTS
-            for name in self.filesystem.list_names(parent)
+        """Return the listed accounts, then unlisted homes, /root as root's."""
+        text, _status, _error = self._passwd
+        accounts = list(_listed_accounts(text))
+        listed_folders = {self._home_folder(account) for account in accounts}
+        stand_ins = [
+            Account(name=name, home=f"{_HOMES_DIRECTORY}/{name}")
+            for name in self.filesystem.list_names(_HOMES_DIRECTORY)
         ]
-        candidates.append(_ROOT_HOME)
+        stand_ins.append(Account(name=_SUPERUSER, uid=_SUPERUSER_ID, home="/root"))
         accounts.extend(
-            Account(name=home.rpartition("/")[2], home=home)
-            for home in candidates
-            if home not in known_homes and self.filesystem.is_dir(home)
+            account
+            for account in stand_ins
+            if self._home_folder(account) not in listed_folders
+            and self.filesystem.is_dir(account.home)
         )
         return tuple(accounts)
 
+    def _home_folder(self, account: Account) -> str:
+        """Return the folder an account's home leads to, links followed, / for none."""
+        return self.filesystem.resolve(account.home or "/")
+
     @functools.cached_property
     def user_homes(self) -> tuple[Account, ...]:
-        """Return one account per distinct home directory the tree holds."""
-        seen: set[str] = set()
-        homes: list[Account] = []
+        """Return one account per distinct home folder, preferring user ID 0."""
+        homes: dict[str, Account] = {}
         for account in self.accounts:
-            home = account.home.rstrip("/")
-            if not home or home in seen or not self.filesystem.is_dir(home):
-                continue
-            seen.add(home)
-            homes.append(account)
-        return tuple(homes)
+            folder = self._home_folder(account)
+            if folder in homes:
+                if account.uid == _SUPERUSER_ID and homes[folder].uid != _SUPERUSER_ID:
+                    homes[folder] = account
+            elif self.filesystem.is_dir(folder):
+                homes[folder] = account
+        return tuple(homes.values())
 
-    # cron and systemd accept a number where they accept a name, and any
-    # account holding user ID 0 is root whatever it is called.
+    @functools.cached_property
+    def user_ids(self) -> dict[str, int]:
+        """Map each name to the user ID its first entry states, root to 0 by default."""
+        user_ids: dict[str, int] = {}
+        for account in self.accounts:
+            if account.uid >= 0 and account.name:
+                user_ids.setdefault(account.name, account.uid)
+        user_ids.setdefault(_SUPERUSER, _SUPERUSER_ID)
+        return user_ids
+
     def access_of(self, user: str) -> AccessLevel:
-        """Return the privilege a command runs with for a named or numbered user."""
-        if user.isdigit():
-            uid = int(user)
-        else:
-            uids = {account.name: account.uid for account in self.accounts}
-            uid = uids.get(user, 0 if user == _SUPERUSER else -1)
-        return AccessLevel.ROOT if uid == 0 else AccessLevel.USER
+        """Return ROOT for a name or user ID that stands for user ID 0, else USER."""
+        uid = int(user) if is_user_id(user) else self.user_ids.get(user)
+        return AccessLevel.ROOT if uid == _SUPERUSER_ID else AccessLevel.USER
 
     def resolve(self, finding: Finding) -> Finding:
         """Return the finding with its resolution fields filled from the image."""
@@ -167,29 +178,40 @@ class LinuxContext(ScanContext):
     def inventory(self) -> tuple[SourceRecord, ...]:
         """Return what became of every evidence source this scan expected."""
         _text, accounts_status, accounts_error = self._passwd
-        whole = self.filesystem.holds_programs
+        caveat = caveat_detail = ""
+        if not self.filesystem.holds_programs:
+            caveat = "Programs were not collected"
+            caveat_detail = (
+                "This is a triage collection without the system's programs. A "
+                "target outside it is left unhashed, and only a bodyfile tells "
+                "whether it exists."
+            )
         records = [
             SourceRecord(
                 name="accounts",
-                path=_ACCOUNTS_FILE,
+                path=ACCOUNTS_FILE,
                 status=accounts_status,
                 essential=True,
                 error=accounts_error,
-                loss=_ACCOUNTS_LOST,
+                loss=(
+                    "The account list was not read, so only /root and the folders "
+                    "in /home were walked as homes, and every account other than "
+                    "root counts as a user."
+                ),
             ),
             SourceRecord(
                 name="filesystem",
                 path=str(self.root),
                 status=SourceStatus.OPENED,
-                caveat="" if whole else _NO_PROGRAMS,
-                caveat_detail="" if whole else _NO_PROGRAMS_DETAIL,
+                caveat=caveat,
+                caveat_detail=caveat_detail,
             ),
         ]
         bodyfile = self.filesystem.bodyfile
         if bodyfile is not None:
             records.append(
                 SourceRecord(
-                    name="bodyfile",
+                    name=_BODYFILE_SOURCE,
                     path=str(bodyfile.source),
                     status=SourceStatus.OPENED,
                 )
@@ -197,69 +219,87 @@ class LinuxContext(ScanContext):
         return tuple(records)
 
 
-def _load_bodyfile(source: Path) -> Bodyfile | None:
-    """Parse a bodyfile, treating an unreadable or empty one as absent."""
+class _UnusedBodyfile(NamedTuple):
+    """A bodyfile left unused, with the error that kept it closed or the warning."""
+
+    source: Path
+    reason: OSError | str
+
+    def report(self) -> None:
+        """Record a bodyfile that failed to open, or log why it is left unused."""
+        if isinstance(self.reason, OSError):
+            ledger.record_artifact_failure(_BODYFILE_SOURCE, self.source, self.reason)
+        else:
+            logger.warning(self.reason, self.source)
+
+
+def _open_bodyfile(source: Path) -> Bodyfile | _UnusedBodyfile:
+    """Return the parsed bodyfile, or why it is unused: unreadable or empty."""
     try:
         bodyfile = Bodyfile.load(source)
     except OSError as error:
-        ledger.record_artifact_failure("bodyfile", source, error)
-        return None
+        return _UnusedBodyfile(source, error)
     if not len(bodyfile):
-        logger.warning("No usable entries in bodyfile %s", source)
-        return None
+        return _UnusedBodyfile(source, "No usable entries in bodyfile %s")
     return bodyfile
 
 
-def _bodyfile_beside(root: Path) -> Path | None:
-    """Look for a bodyfile beside the image root, by its conventional names."""
-    # Like an $MFT kept next to a Windows image, the bodyfile is found by its
-    # file name, one level around the root, under any folder name.
-    nearby = [root.parent, *(d for d in safe_iterdir(root.parent) if safe_is_dir(d))]
-    for directory in nearby:
-        if directory == root:
-            continue
-        for entry in sorted(safe_iterdir(directory)):
-            if entry.name.lower() in _BODYFILE_NAMES and safe_is_file(entry):
-                return entry
-    return None
-
-
-def _collected_size(root: Path, image_path: str) -> int | None:
-    """Return the size of a regular file the tree stores at a plain path."""
-    try:
-        status = io_path(root.joinpath(*image_path.strip("/").split("/"))).lstat()
-    except OSError:
+def _named_bodyfile(source: Path) -> Bodyfile | None:
+    """Return the bodyfile given with --bodyfile, else report why it is unused."""
+    opened = _open_bodyfile(source)
+    if isinstance(opened, _UnusedBodyfile):
+        opened.report()
         return None
-    return status.st_size if stat.S_ISREG(status.st_mode) else None
+    return opened
+
+
+def _bodyfiles_beside(root: Path) -> Iterator[Path]:
+    """Yield files named as a bodyfile in the root's parent and in folders beside it."""
+    parent = root.parent
+    # A drive root is its own parent, and the folders beside it are the image's.
+    if parent == root:
+        return
+    siblings = sorted(
+        entry for entry in safe_iterdir(parent) if entry != root and safe_is_dir(entry)
+    )
+    for folder in (parent, *siblings):
+        for entry in sorted(safe_iterdir(folder)):
+            if entry.name.lower() in _BODYFILE_NAMES and safe_is_file(entry):
+                yield entry
 
 
 def _own_bodyfile(root: Path) -> Bodyfile | None:
-    """Return a bodyfile found beside the root, if it describes this very tree."""
-    # A folder of several hosts keeps their bodyfiles side by side. Taking a
-    # neighbour's would date and resolve every finding from the wrong machine,
-    # so a discovered file must agree with the tree on the account list's size.
-    source = _bodyfile_beside(root)
-    bodyfile = _load_bodyfile(source) if source is not None else None
-    if bodyfile is None:
-        return None
-    recorded = bodyfile.lookup(_ACCOUNTS_FILE)
-    collected = _collected_size(root, _ACCOUNTS_FILE)
-    if recorded is None or collected is None or recorded.size != collected:
-        logger.warning(
-            "Ignoring bodyfile %s: it does not describe this tree. "
-            "Pass it with --bodyfile to use it anyway.",
-            source,
+    """Return the tree's own bodyfile from beside it, else report why each is unused."""
+    collected = PosixImage(root).size(ACCOUNTS_FILE)
+    unused: list[_UnusedBodyfile] = []
+    for source in _bodyfiles_beside(root):
+        opened = _open_bodyfile(source)
+        if isinstance(opened, _UnusedBodyfile):
+            unused.append(opened)
+            continue
+        recorded = opened.lookup(ACCOUNTS_FILE)
+        if recorded is not None and recorded.size == collected:
+            return opened
+        unused.append(
+            _UnusedBodyfile(
+                source,
+                f"Ignoring bodyfile %s: its {ACCOUNTS_FILE} entry fails to match "
+                "this tree. Pass it with --bodyfile to use it anyway.",
+            )
         )
-        return None
-    return bodyfile
+    for rejected in unused:
+        rejected.report()
+    return None
 
 
 def build_context(
     path: Path, hostname: str = "", metadata_file: Path | None = None
 ) -> LinuxContext:
-    """Build a LinuxContext from the directory holding a filesystem root."""
+    """Build a LinuxContext over a tree and the bodyfile given or found beside it."""
+    if not safe_is_dir(path):
+        raise ValueError(f"{path} is no folder. Pass the root folder of a Linux tree.")
     bodyfile = (
-        _own_bodyfile(path) if metadata_file is None else _load_bodyfile(metadata_file)
+        _own_bodyfile(path) if metadata_file is None else _named_bodyfile(metadata_file)
     )
     return LinuxContext(
         root=path,
@@ -269,10 +309,10 @@ def build_context(
 
 
 def detects(path: Path) -> bool:
-    """Report whether a scan target holds a Linux filesystem root."""
+    """Report whether a scan target is a folder holding /etc/passwd or an os-release."""
     if not safe_is_dir(path):
         return False
-    return any(safe_is_file(path / marker) for marker in _OS_MARKERS)
+    return any(safe_is_file(path / marker.lstrip("/")) for marker in _LINUX_MARKERS)
 
 
 LINUX = Platform(
@@ -281,7 +321,11 @@ LINUX = Platform(
     detects=detects,
     build_context=build_context,
     metadata_option="bodyfile",
-    change_basis=_CHANGE_BASIS,
-    change_artifacts=_CHANGE_ARTIFACTS,
+    change_basis=(
+        "Set only from the modification time a bodyfile recorded for the file on "
+        "the host when the evidence was taken. The times of the collected copies "
+        "are left out because extraction and repacking replace them."
+    ),
+    change_artifacts=_BODYFILE_SOURCE,
     refresh_data=download_gtfobins,
 )

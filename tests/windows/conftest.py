@@ -1,10 +1,9 @@
-"""Builders shared by the Windows layer tests: hives, event logs and links."""
+"""Builders shared by the Windows layer tests: hives and event logs."""
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable, Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO
@@ -13,10 +12,12 @@ import pyregf
 import pytest
 from pyrsistencesniper.windows import evtx_index, registry
 
+from ..conftest import link_directory  # noqa: F401
+
 HiveKeys = Mapping[str, Mapping[str, object]]
 
 _EVENT_NAMESPACE = "http://schemas.microsoft.com/win/2004/08/events/event"
-_RECORD_TIME = datetime(2026, 7, 21, 12, 0, 0)
+_RECORD_TIME = datetime(2026, 7, 21, 12, 0, 0, tzinfo=UTC)
 
 
 class FakeValue:
@@ -47,23 +48,23 @@ class FakeValue:
         return int(pyregf.value_types.BINARY_DATA)
 
     def get_data(self) -> bytes | None:
-        """Return the raw bytes, None for a value that holds no data at all."""
+        """Return data given as bytes, None for text, number or list data."""
         return self._data if isinstance(self._data, bytes) else None
 
     def get_data_as_string(self) -> str:
-        """Return string data, raising as libregf does when the data is not text."""
+        """Return string data, raising as libregf does for other data."""
         if not isinstance(self._data, str):
             raise OSError("pyregf_value_get_data_as_string: unable to retrieve data")
         return self._data
 
     def get_data_as_integer(self) -> int:
-        """Return integer data, raising as libregf does when it is not a number."""
+        """Return integer data, raising as libregf does for other data."""
         if not isinstance(self._data, int):
             raise OSError("pyregf_value_get_data_as_integer: unable to retrieve data")
         return self._data
 
     def get_data_as_multi_string(self) -> list[str]:
-        """Return multi-string data, raising as libregf does when it is not a list."""
+        """Return multi-string data, raising as libregf does for other data."""
         if not isinstance(self._data, list):
             raise OSError("pyregf_value_get_data_as_multi_string: unable to retrieve")
         return list(self._data)
@@ -91,6 +92,10 @@ class FakeKey:
     def get_name(self) -> str:
         """Return the key name."""
         return self.name
+
+    def get_offset(self) -> int:
+        """Return the id of the key object as its cell offset."""
+        return id(self)
 
     def get_number_of_values(self) -> int:
         """Return how many values the key holds."""
@@ -195,16 +200,13 @@ class HiveFiles:
         self.hives: dict[Path, FakeHive] = {}
         self.opened: list[Path] = []
         self.refused: list[Path] = []
-        # What a hive that opens only after repair holds, and the copies opened
         self.repaired_hive: FakeHive | None = None
         self.repaired_copies: list[bytes] = []
 
     def add(self, path: Path, keys: HiveKeys | None = None) -> FakeHive:
         """Create a hive file and serve these keys when the registry opens it."""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"regf")
         hive = FakeHive(keys)
-        self.hives[path.resolve()] = hive
+        self.hives[self.damaged(path).resolve()] = hive
         return hive
 
     def damaged(self, path: Path) -> Path:
@@ -243,11 +245,9 @@ class HiveFiles:
         return _PyregfFile(self)
 
 
-# The $MFT of an image is searched for beside its root, so the root lies two
-# folders below tmp_path, where no other test can leave one to be found.
 @pytest.fixture
 def image_root(tmp_path: Path) -> Path:
-    """Return an empty image root with nothing beside it."""
+    """Return an empty image root two folders down, where no $MFT lies beside it."""
     root = tmp_path / "case" / "image"
     root.mkdir(parents=True)
     return root
@@ -255,9 +255,7 @@ def image_root(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def hive_files(image_root: Path, monkeypatch: pytest.MonkeyPatch) -> HiveFiles:
-    """Return the hives of the image at image_root, read by the real Registry."""
-    # No hive writer exists, so libregf is the one layer replaced: discovery,
-    # the Registry, the context and the engine all run as they do in a scan.
+    """Return the hives of the image at image_root, served to the real Registry."""
     files = HiveFiles(image_root)
     monkeypatch.setattr(
         registry,
@@ -267,11 +265,11 @@ def hive_files(image_root: Path, monkeypatch: pytest.MonkeyPatch) -> HiveFiles:
     return files
 
 
-class UnresolvablePath(type(Path())):  # type: ignore[misc]
+class UnresolvablePath(type(Path())):
     """A path the volume refuses to resolve, as a corrupt directory entry is."""
 
     def resolve(self, strict: bool = False) -> Path:
-        """Raise the error a mounted image gives for an entry it cannot read."""
+        """Raise the error a mounted image gives for a corrupt directory entry."""
         raise OSError(22, "The file or directory is corrupted and unreadable")
 
 
@@ -302,7 +300,7 @@ class FakeEventRecord:
         return self._xml
 
     def timestamp(self) -> datetime:
-        """Return the record time without a zone, as python-evtx does."""
+        """Return the record time in UTC, as python-evtx does."""
         return self._when
 
     def record_num(self) -> int:
@@ -375,7 +373,7 @@ class EventLogs:
         return path
 
     def write(self, name: str, content: bytes = b"x") -> Path:
-        """Create a log file no reader can parse, as a damaged log is."""
+        """Create a log file that parses only once seed serves records for it."""
         self.directory.mkdir(parents=True, exist_ok=True)
         path = self.directory / name
         path.write_bytes(content)
@@ -397,22 +395,3 @@ def event_logs(image_root: Path, monkeypatch: pytest.MonkeyPatch) -> EventLogs:
     logs = EventLogs(image_root)
     monkeypatch.setattr(evtx_index, "EvtxReader", SimpleNamespace(Evtx=logs.reader))
     return logs
-
-
-# Windows grants symbolic links only to an elevated or developer-mode account,
-# and a junction needs no privilege, so a junction stands in for the link there.
-def link_directory(link: Path, target: Path) -> None:
-    """Make a directory link, skipping the test on a host that can make none."""
-    try:
-        link.symlink_to(target, target_is_directory=True)
-    except (OSError, NotImplementedError):
-        if os.name != "nt":
-            pytest.skip("this host cannot create a symbolic link")
-    else:
-        return
-    import _winapi
-
-    try:
-        _winapi.CreateJunction(str(target), str(link))
-    except OSError:
-        pytest.skip("this host can create neither a symbolic link nor a junction")

@@ -6,52 +6,45 @@ from typing import TYPE_CHECKING
 
 import pytest
 from pyrsistencesniper.core.models import AccessLevel, Finding, Severity
-from pyrsistencesniper.core.profile import DetectionProfile
 from pyrsistencesniper.plugins.windows.T1547.terminal_services import (
     RdpClxDll,
     RdpVirtualChannel,
     RdpWdsStartupPrograms,
     TsInitialProgram,
 )
-from pyrsistencesniper.windows.context import WINDOWS
 
-from .conftest import make_node, make_plugin, setup_keys
+from .conftest import make_node, make_plugin, setup_keys, shipped_profile
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-_TS_INSTALL = (
+    from pyrsistencesniper.windows.registry import RegistryNode
+
+_RDPWD_KEY = r"ControlSet001\Control\Terminal Server\Wds\rdpwd"
+_STARTUP_PROGRAMS_PATH = rf"HKLM\SYSTEM\{_RDPWD_KEY}\StartupPrograms"
+_INSTALL_SHADOW_KEY = (
     r"Microsoft\Windows NT\CurrentVersion\Terminal Server\Install"
     r"\Software\Microsoft\Windows\CurrentVersion"
 )
-_TS_RUNONCEEX_KEY = rf"{_TS_INSTALL}\RunOnceEx"
-_TS_RUNONCEEX_PATH = rf"HKLM\SOFTWARE\{_TS_RUNONCEEX_KEY}"
+_SHADOW_RUNONCEEX_KEY = rf"{_INSTALL_SHADOW_KEY}\RunOnceEx"
+_SECTION_PATH = rf"HKLM\SOFTWARE\{_SHADOW_RUNONCEEX_KEY}\0001"
 _ADDINS_KEY = r"Microsoft\Terminal Server Client\Default\AddIns"
-_ADDINS_PATH = rf"HKLM\SOFTWARE\{_ADDINS_KEY}"
-_SECTION_COMMAND = r"C:\ProgramData\evil.dll|Install"
-_WDS_STARTUP_POLICY = DetectionProfile.load(WINDOWS.default_profile).policy_for(
-    "rdp_wds_startup"
-)
+_ADDIN_NAME_PATH = rf"HKLM\SOFTWARE\{_ADDINS_KEY}\MyAddin\Name"
+_ADDIN_DLL = r"C:\evil.dll"
 
 _VALUE_CASES: list[tuple[type, str, str, str, str]] = [
     (
         TsInitialProgram,
+        r"HKLM\SOFTWARE",
         r"Policies\Microsoft\Windows NT\Terminal Services",
-        r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services",
         "InitialProgram",
         r"C:\backdoor.exe",
     ),
-    (
-        RdpWdsStartupPrograms,
-        r"ControlSet001\Control\Terminal Server\Wds\rdpwd",
-        r"HKLM\SYSTEM\ControlSet001\Control\Terminal Server\Wds\rdpwd",
-        "StartupPrograms",
-        "evil_clip",
-    ),
+    (RdpWdsStartupPrograms, r"HKLM\SYSTEM", _RDPWD_KEY, "StartupPrograms", "evil_clip"),
     (
         RdpClxDll,
+        r"HKLM\SYSTEM",
         r"ControlSet001\Control\Terminal Server\DefaultUserConfiguration",
-        r"HKLM\SYSTEM\ControlSet001\Control\Terminal Server\DefaultUserConfiguration",
         "ClxDllPath",
         r"C:\evil\clx.dll",
     ),
@@ -63,21 +56,34 @@ def _reported(findings: list[Finding]) -> list[tuple[str, str]]:
     return [(finding.path, finding.value) for finding in findings]
 
 
-def _addins(values: dict[str, object]) -> object:
-    """Build an AddIns key holding one add-in subkey with the given values."""
-    return make_node(children={"MyAddin": make_node("MyAddin", values)})
+def _addins(values: dict[str, object]) -> RegistryNode:
+    """Build an AddIns key holding the MyAddin subkey with the given values."""
+    return make_node(children={"MyAddin": make_node(values=values)})
+
+
+def _runonceex(section: RegistryNode) -> RegistryNode:
+    """Build a RunOnceEx key holding the given section as its subkey 0001."""
+    return make_node(children={"0001": section})
+
+
+def _startup_programs_findings(tmp_path: Path, program_list: str) -> list[Finding]:
+    """Return the rows of the StartupPrograms check over the given program list."""
+    plugin = make_plugin(RdpWdsStartupPrograms, tmp_path)
+    values = {"StartupPrograms": program_list}
+    setup_keys(plugin, {_RDPWD_KEY: make_node(values=values)})
+    return plugin.run()
 
 
 @pytest.mark.parametrize(
-    ("plugin_cls", "key", "reported_key", "value_name", "value_data"),
+    ("plugin_cls", "hive_path", "key", "value_name", "value_data"),
     _VALUE_CASES,
     ids=[case[0].__name__ for case in _VALUE_CASES],
 )
 def test_value_is_read_from_its_declared_key(
     tmp_path: Path,
     plugin_cls: type,
+    hive_path: str,
     key: str,
-    reported_key: str,
     value_name: str,
     value_data: str,
 ) -> None:
@@ -87,9 +93,38 @@ def test_value_is_read_from_its_declared_key(
 
     findings = plugin.run()
 
-    assert _reported(findings) == [(rf"{reported_key}\{value_name}", value_data)]
+    assert _reported(findings) == [(rf"{hive_path}\{key}\{value_name}", value_data)]
     assert findings[0].access_gained is AccessLevel.SYSTEM
     assert findings[0].mitre_id == "T1547.001"
+
+
+def test_startup_programs_list_is_split_into_its_programs(tmp_path: Path) -> None:
+    """termsrv.dll starts each comma-separated program, so each one is a row."""
+    findings = _startup_programs_findings(tmp_path, r"rdpclip,C:\evil.exe")
+
+    assert _reported(findings) == [
+        (_STARTUP_PROGRAMS_PATH, "rdpclip"),
+        (_STARTUP_PROGRAMS_PATH, r"C:\evil.exe"),
+    ]
+
+
+def test_default_startup_program_is_one_row(tmp_path: Path) -> None:
+    """The default rdpclip alone yields one row holding rdpclip."""
+    findings = _startup_programs_findings(tmp_path, "rdpclip")
+
+    assert _reported(findings) == [(_STARTUP_PROGRAMS_PATH, "rdpclip")]
+
+
+def test_startup_programs_description_names_a_comma_delimited_list(
+    tmp_path: Path,
+) -> None:
+    """The StartupPrograms row describes its value as a comma-delimited list."""
+    findings = _startup_programs_findings(tmp_path, "rdpclip")
+
+    assert [finding.description for finding in findings] == [
+        "The WDS StartupPrograms value is a comma-delimited list of programs "
+        "started in every RDP session. The default is 'rdpclip' alone."
+    ]
 
 
 @pytest.mark.parametrize(
@@ -101,136 +136,113 @@ def test_shipped_profile_allows_only_the_default_startup_program(
     value: str, expected: Severity
 ) -> None:
     """rdpclip is the clipboard helper every RDP session starts, so it rates INFO."""
-    finding = Finding(value=value, check_id="rdp_wds_startup")
+    check_id = RdpWdsStartupPrograms.definition.id
+    finding = Finding(value=value, check_id=check_id)
 
-    assert _WDS_STARTUP_POLICY.classify(finding) is expected
-
-
-class TestRdpVirtualChannel:
-    """Cases for RDP client add-ins, each naming its DLL in the Name value."""
-
-    def test_name_value_of_an_add_in_is_reported(self, tmp_path: Path) -> None:
-        """The Remote Desktop client loads the DLL an add-in subkey names."""
-        plugin = make_plugin(RdpVirtualChannel, tmp_path)
-        setup_keys(plugin, {_ADDINS_KEY: _addins({"Name": r"C:\evil.dll"})})
-
-        findings = plugin.run()
-
-        assert _reported(findings) == [
-            (rf"{_ADDINS_PATH}\MyAddin\Name", r"C:\evil.dll")
-        ]
-        assert findings[0].access_gained is AccessLevel.SYSTEM
-
-    def test_settings_of_an_add_in_are_not_reported(self, tmp_path: Path) -> None:
-        """View Enabled is a setting of the add-in, and its 1 yields no finding."""
-        plugin = make_plugin(RdpVirtualChannel, tmp_path)
-        setup_keys(
-            plugin,
-            {_ADDINS_KEY: _addins({"Name": r"C:\evil.dll", "View Enabled": 1})},
-        )
-
-        assert _reported(plugin.run()) == [
-            (rf"{_ADDINS_PATH}\MyAddin\Name", r"C:\evil.dll")
-        ]
-
-    def test_binary_name_keeps_its_last_character(self, tmp_path: Path) -> None:
-        """A name stored as UTF-16 bytes is shown whole, as hex, with nothing cut."""
-        stored = r"C:\evil.dll".encode("utf-16-le")
-        plugin = make_plugin(RdpVirtualChannel, tmp_path)
-        setup_keys(plugin, {_ADDINS_KEY: _addins({"Name": stored})})
-
-        findings = plugin.run()
-
-        assert [finding.value for finding in findings] == [stored.hex(" ")]
-        assert bytes.fromhex(findings[0].value).decode("utf-16-le") == r"C:\evil.dll"
-
-    def test_add_in_without_a_name_is_not_reported(self, tmp_path: Path) -> None:
-        """An add-in with a blank name loads nothing, so it yields no finding."""
-        plugin = make_plugin(RdpVirtualChannel, tmp_path)
-        setup_keys(plugin, {_ADDINS_KEY: _addins({"Name": ""})})
-
-        assert plugin.run() == []
+    assert shipped_profile().policy_for(check_id).classify(finding) is expected
 
 
-class TestTerminalServerInstallShadow:
-    """Cases for the Terminal Server Install shadow of the machine Run keys."""
+def test_name_value_of_an_add_in_is_reported(tmp_path: Path) -> None:
+    """The Remote Desktop client loads the DLL an add-in subkey names."""
+    plugin = make_plugin(RdpVirtualChannel, tmp_path)
+    setup_keys(plugin, {_ADDINS_KEY: _addins({"Name": _ADDIN_DLL})})
 
-    @pytest.mark.parametrize("key_name", ["Run", "Runonce"])
-    def test_value_of_a_flat_shadow_key_is_reported(
-        self, tmp_path: Path, key_name: str
-    ) -> None:
-        """The Run and RunOnce halves of the shadow hold their commands as values."""
-        plugin = make_plugin(TsInitialProgram, tmp_path)
-        setup_keys(
-            plugin,
-            {
-                rf"{_TS_INSTALL}\{key_name}": make_node(
-                    values={"Updater": r"C:\evil\rdp.exe"}
-                )
-            },
-        )
+    findings = plugin.run()
 
-        assert _reported(plugin.run()) == [
-            (rf"HKLM\SOFTWARE\{_TS_INSTALL}\{key_name}\Updater", r"C:\evil\rdp.exe")
-        ]
+    assert _reported(findings) == [(_ADDIN_NAME_PATH, _ADDIN_DLL)]
+    assert findings[0].access_gained is AccessLevel.SYSTEM
 
-    def test_runonceex_section_command_is_reported(self, tmp_path: Path) -> None:
-        """RunOnceEx keeps its commands one level down, in ordered section subkeys."""
-        section = make_node(name="0001", values={"1": _SECTION_COMMAND})
-        plugin = make_plugin(TsInitialProgram, tmp_path)
-        setup_keys(plugin, {_TS_RUNONCEEX_KEY: make_node(children={"0001": section})})
 
-        findings = plugin.run()
+def test_settings_of_an_add_in_are_left_out(tmp_path: Path) -> None:
+    """View Enabled is a setting of the add-in, and its 1 yields no row."""
+    values: dict[str, object] = {"Name": _ADDIN_DLL, "View Enabled": 1}
+    plugin = make_plugin(RdpVirtualChannel, tmp_path)
+    setup_keys(plugin, {_ADDINS_KEY: _addins(values)})
 
-        assert _reported(findings) == [
-            (rf"{_TS_RUNONCEEX_PATH}\0001\1", _SECTION_COMMAND)
-        ]
-        assert findings[0].access_gained is AccessLevel.SYSTEM
+    assert _reported(plugin.run()) == [(_ADDIN_NAME_PATH, _ADDIN_DLL)]
 
-    def test_runonceex_depend_subkey_command_is_reported(self, tmp_path: Path) -> None:
-        """A section's Depend subkey names DLLs loaded before the command runs."""
-        depend = make_node(name="Depend", values={"1": r"C:\ProgramData\evil.dll"})
-        section = make_node(name="0001", children={"Depend": depend})
-        plugin = make_plugin(TsInitialProgram, tmp_path)
-        setup_keys(plugin, {_TS_RUNONCEEX_KEY: make_node(children={"0001": section})})
 
-        assert _reported(plugin.run()) == [
-            (rf"{_TS_RUNONCEEX_PATH}\0001\Depend\1", r"C:\ProgramData\evil.dll")
-        ]
+def test_binary_name_keeps_its_last_character(tmp_path: Path) -> None:
+    """A name stored as UTF-16 bytes is shown whole, as hex, with nothing cut."""
+    stored = _ADDIN_DLL.encode("utf-16-le")
+    plugin = make_plugin(RdpVirtualChannel, tmp_path)
+    setup_keys(plugin, {_ADDINS_KEY: _addins({"Name": stored})})
 
-    def test_runonceex_title_and_flags_are_not_reported(self, tmp_path: Path) -> None:
-        """The values of the RunOnceEx key itself configure a dialog and run nothing."""
-        plugin = make_plugin(TsInitialProgram, tmp_path)
-        setup_keys(
-            plugin,
-            {
-                _TS_RUNONCEEX_KEY: make_node(
-                    values={"Title": "Installing", "Flags": 128}
-                )
-            },
-        )
+    findings = plugin.run()
 
-        assert plugin.run() == []
+    assert [finding.value for finding in findings] == [stored.hex(" ")]
+    assert bytes.fromhex(findings[0].value).decode("utf-16-le") == _ADDIN_DLL
 
-    def test_runonceex_section_caption_stays_quiet(self, tmp_path: Path) -> None:
-        """A section's unnamed default holds the progress caption and runs nothing."""
-        section = make_node(name="0001", values={"(Default)": "Installing updates"})
-        plugin = make_plugin(TsInitialProgram, tmp_path)
-        setup_keys(plugin, {_TS_RUNONCEEX_KEY: make_node(children={"0001": section})})
 
-        assert plugin.run() == []
+def test_add_in_with_a_blank_name_is_left_out(tmp_path: Path) -> None:
+    """An add-in with a blank name loads nothing, so it yields no row."""
+    plugin = make_plugin(RdpVirtualChannel, tmp_path)
+    setup_keys(plugin, {_ADDINS_KEY: _addins({"Name": ""})})
 
-    def test_machine_runonceex_key_is_not_the_one_read(self, tmp_path: Path) -> None:
-        """The machine-wide RunOnceEx belongs to run_keys and is left unread here."""
-        section = make_node(name="0001", values={"1": _SECTION_COMMAND})
-        plugin = make_plugin(TsInitialProgram, tmp_path)
-        setup_keys(
-            plugin,
-            {
-                r"Microsoft\Windows\CurrentVersion\RunOnceEx": make_node(
-                    children={"0001": section}
-                )
-            },
-        )
+    assert plugin.run() == []
 
-        assert plugin.run() == []
+
+@pytest.mark.parametrize("key_name", ["Run", "Runonce"])
+def test_value_of_a_flat_shadow_key_is_reported(tmp_path: Path, key_name: str) -> None:
+    """The flat shadow Run and Runonce keys hold their commands as values."""
+    shadow_key = rf"{_INSTALL_SHADOW_KEY}\{key_name}"
+    plugin = make_plugin(TsInitialProgram, tmp_path)
+    setup_keys(plugin, {shadow_key: make_node(values={"Updater": r"C:\evil\rdp.exe"})})
+
+    assert _reported(plugin.run()) == [
+        (rf"HKLM\SOFTWARE\{shadow_key}\Updater", r"C:\evil\rdp.exe")
+    ]
+
+
+def test_runonceex_section_command_is_reported(tmp_path: Path) -> None:
+    """RunOnceEx keeps its commands one level down, in ordered section subkeys."""
+    command = r"C:\ProgramData\evil.dll|Install"
+    plugin = make_plugin(TsInitialProgram, tmp_path)
+    setup_keys(
+        plugin, {_SHADOW_RUNONCEEX_KEY: _runonceex(make_node(values={"1": command}))}
+    )
+
+    findings = plugin.run()
+
+    assert _reported(findings) == [(rf"{_SECTION_PATH}\1", command)]
+    assert findings[0].access_gained is AccessLevel.SYSTEM
+
+
+def test_runonceex_depend_subkey_command_is_reported(tmp_path: Path) -> None:
+    """A section's Depend subkey names DLLs loaded before the command runs."""
+    depend = make_node(values={"1": r"C:\ProgramData\evil.dll"})
+    section = make_node(children={"Depend": depend})
+    plugin = make_plugin(TsInitialProgram, tmp_path)
+    setup_keys(plugin, {_SHADOW_RUNONCEEX_KEY: _runonceex(section)})
+
+    assert _reported(plugin.run()) == [
+        (rf"{_SECTION_PATH}\Depend\1", r"C:\ProgramData\evil.dll")
+    ]
+
+
+def test_runonceex_title_and_flags_are_left_out(tmp_path: Path) -> None:
+    """The values of the RunOnceEx key itself configure a dialog and run nothing."""
+    dialog = make_node(values={"Title": "Installing", "Flags": 128})
+    plugin = make_plugin(TsInitialProgram, tmp_path)
+    setup_keys(plugin, {_SHADOW_RUNONCEEX_KEY: dialog})
+
+    assert plugin.run() == []
+
+
+def test_runonceex_section_caption_is_left_out(tmp_path: Path) -> None:
+    """A section's unnamed default holds the progress caption and runs nothing."""
+    section = make_node(values={"(Default)": "Installing updates"})
+    plugin = make_plugin(TsInitialProgram, tmp_path)
+    setup_keys(plugin, {_SHADOW_RUNONCEEX_KEY: _runonceex(section)})
+
+    assert plugin.run() == []
+
+
+def test_machine_runonceex_key_is_left_to_run_keys(tmp_path: Path) -> None:
+    """The machine-wide RunOnceEx belongs to run_keys and is left unread here."""
+    section = make_node(values={"1": r"C:\ProgramData\evil.dll|Install"})
+    plugin = make_plugin(TsInitialProgram, tmp_path)
+    machine_runonceex_key = r"Microsoft\Windows\CurrentVersion\RunOnceEx"
+    setup_keys(plugin, {machine_runonceex_key: _runonceex(section)})
+
+    assert plugin.run() == []

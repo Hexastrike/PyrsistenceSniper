@@ -7,10 +7,14 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
-# The File Explorer class, whose opennewwindow verb opens a new Explorer window.
 _FILE_EXPLORER_CLSID = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}"
 _THIS_PC_CLSID = "{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
 _MY_DOCUMENTS_CLSID = "{450D8FBA-AD25-11D0-98A8-0800361B1103}"
+_COMMAND_KEY_BY_CLSID: dict[str, str] = {
+    _FILE_EXPLORER_CLSID: r"shell\opennewwindow\command",
+    _THIS_PC_CLSID: r"shell\open\command",
+    _MY_DOCUMENTS_CLSID: r"shell\open\command",
+}
 
 
 @register_plugin
@@ -25,24 +29,12 @@ class ExplorerClsidHijack(WindowsPlugin):
             "The shell command registered on the File Explorer, This PC or My "
             "Documents CLSID runs when a user opens that Explorer namespace."
         ),
-        targets=(
+        targets=tuple(
             RegistryTarget(
-                path=(
-                    rf"SOFTWARE\Classes\CLSID\{_FILE_EXPLORER_CLSID}"
-                    r"\shell\opennewwindow\command"
-                ),
+                path=rf"SOFTWARE\Classes\CLSID\{clsid}\{command_key}",
                 values="(Default)",
                 scope=HiveScope.BOTH,
-            ),
-            RegistryTarget(
-                path=rf"SOFTWARE\Classes\CLSID\{_THIS_PC_CLSID}\shell\open\command",
-                values="(Default)",
-                scope=HiveScope.BOTH,
-            ),
-            RegistryTarget(
-                path=rf"SOFTWARE\Classes\CLSID\{_MY_DOCUMENTS_CLSID}\shell\open\command",
-                values="(Default)",
-                scope=HiveScope.BOTH,
-            ),
+            )
+            for clsid, command_key in _COMMAND_KEY_BY_CLSID.items()
         ),
     )

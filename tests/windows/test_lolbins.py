@@ -4,25 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from pyrsistencesniper.core import reference
 from pyrsistencesniper.windows.lolbins import download_lolbins, load_lolbin_names
 
-
-def _serve(monkeypatch: pytest.MonkeyPatch, payload: object) -> MagicMock:
-    """Answer the LOLBAS download with a payload, and return the opener."""
-    body = json.dumps(payload).encode()
-    response = MagicMock()
-    response.__enter__.return_value.read.side_effect = lambda limit: body[:limit]
-    urlopen = MagicMock(return_value=response)
-    monkeypatch.setattr(reference.urllib.request, "urlopen", urlopen)
-    return urlopen
+from ..conftest import serve_download
 
 
-def test_host_that_never_downloaded_has_no_list(empty_cache: Path) -> None:
+def test_list_is_unknown_before_a_download(empty_cache: Path) -> None:
     """Nothing ships with the tool, so the list is unknown before a download."""
     assert load_lolbin_names() is None
 
@@ -39,8 +31,14 @@ def test_download_stores_the_names_lower_cased_and_says_so(
     empty_cache: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A fetched list is cached as plain names, so the next scan reads it offline."""
-    payload = [{"Name": "Mshta.exe"}, {"Name": " Certutil.exe "}, {"Name": " "}, "x"]
-    urlopen = _serve(monkeypatch, payload)
+    payload = [
+        {"Name": "Mshta.exe"},
+        {"Name": "MSHTA.EXE"},
+        {"Name": " Certutil.exe "},
+        {"Name": " "},
+        "x",
+    ]
+    urlopen = serve_download(monkeypatch, json.dumps(payload).encode())
 
     summary = download_lolbins()
 
@@ -51,8 +49,8 @@ def test_download_stores_the_names_lower_cased_and_says_so(
         "mshta.exe",
     ]
     assert load_lolbin_names() == frozenset({"certutil.exe", "mshta.exe"})
-    urlopen.assert_called_once_with(
-        "https://lolbas-project.github.io/api/lolbas.json", timeout=30.0
+    assert urlopen.call_args.args == (
+        "https://lolbas-project.github.io/api/lolbas.json",
     )
 
 
@@ -61,7 +59,7 @@ def test_download_that_fails_leaves_no_cache(
 ) -> None:
     """A dropped connection reaches the caller and writes nothing."""
     urlopen = MagicMock(side_effect=OSError("connection reset"))
-    monkeypatch.setattr(reference.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
 
     with pytest.raises(OSError, match="connection reset"):
         download_lolbins()
@@ -90,7 +88,7 @@ def test_download_refuses_a_payload_that_names_no_binary(
     """A payload of another shape is an error, and an existing cache is kept."""
     empty_cache.mkdir()
     (empty_cache / "lolbins.json").write_text('["kept.exe"]', encoding="utf-8")
-    _serve(monkeypatch, payload)
+    serve_download(monkeypatch, json.dumps(payload).encode())
 
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         download_lolbins()

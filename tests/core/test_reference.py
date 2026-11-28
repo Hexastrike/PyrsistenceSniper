@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -10,47 +12,58 @@ import pytest
 from pyrsistencesniper.core import reference
 from pyrsistencesniper.core.reference import fetch_json, load_names, store_names
 
+from ..conftest import serve_download
+
 _URL = "https://lists.example/names.json"
-
-
-def _serve(monkeypatch: pytest.MonkeyPatch, body: bytes) -> MagicMock:
-    """Answer the download with a fixed body, and return the opener."""
-    response = MagicMock()
-    response.__enter__.return_value.read.side_effect = lambda limit: body[:limit]
-    urlopen = MagicMock(return_value=response)
-    monkeypatch.setattr(reference.urllib.request, "urlopen", urlopen)
-    return urlopen
+_BODY_AT_THE_BOUND = b'["abcd"]'
+_PAYLOAD_BOUND = len(_BODY_AT_THE_BOUND)
 
 
 def test_fetch_decodes_the_document_and_sets_a_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A download is one request with a timeout, returned as decoded JSON."""
-    urlopen = _serve(monkeypatch, b'{"names": ["a"]}')
+    urlopen = serve_download(monkeypatch, b'{"names": ["a"]}')
 
     assert fetch_json(_URL) == {"names": ["a"]}
     urlopen.assert_called_once_with(_URL, timeout=30.0)
 
 
-def test_fetch_refuses_an_oversized_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The response is read to a cap, so a hostile mirror cannot fill memory."""
-    monkeypatch.setattr(reference, "_MAX_PAYLOAD_BYTES", 8)
-    _serve(monkeypatch, b'["a.exe"]')
+def test_fetch_accepts_a_body_as_long_as_the_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A body of exactly the bound is decoded whole."""
+    monkeypatch.setattr(reference, "_MAX_PAYLOAD_BYTES", _PAYLOAD_BOUND)
+    serve_download(monkeypatch, _BODY_AT_THE_BOUND)
 
-    with pytest.raises(ValueError, match=rf"^Download of {_URL} exceeds 8 bytes$"):
+    assert fetch_json(_URL) == ["abcd"]
+
+
+def test_fetch_refuses_a_body_past_the_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The body is read to one byte past the bound, and a longer one is refused."""
+    monkeypatch.setattr(reference, "_MAX_PAYLOAD_BYTES", _PAYLOAD_BOUND)
+    urlopen = serve_download(monkeypatch, b'["abcde"]')
+    refusal = rf"^Download of {re.escape(_URL)} exceeds {_PAYLOAD_BOUND} bytes$"
+
+    with pytest.raises(ValueError, match=refusal):
         fetch_json(_URL)
+
+    reader = urlopen.return_value.__enter__.return_value.read
+    reader.assert_called_once_with(_PAYLOAD_BOUND + 1)
 
 
 def test_fetch_passes_a_failed_request_to_the_caller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A dropped connection is raised after one attempt."""
-    urlopen = MagicMock(side_effect=OSError("connection reset"))
-    monkeypatch.setattr(reference.urllib.request, "urlopen", urlopen)
+    reset = ConnectionResetError()
+    urlopen = MagicMock(side_effect=reset)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
 
-    with pytest.raises(OSError, match="connection reset"):
+    with pytest.raises(ConnectionResetError) as raised:
         fetch_json(_URL)
 
+    assert raised.value is reset
     assert urlopen.call_count == 1
 
 
@@ -63,13 +76,13 @@ def test_stored_names_are_sorted_and_load_back(empty_cache: Path) -> None:
     assert load_names("names.json") == frozenset({"a", "b"})
 
 
-def test_list_that_was_never_stored_loads_as_none(empty_cache: Path) -> None:
-    """A host that never downloaded a list has none."""
+def test_list_absent_from_the_cache_loads_as_none(empty_cache: Path) -> None:
+    """A host without a downloaded list has none to load."""
     assert load_names("names.json") is None
 
 
 def test_empty_names_in_a_cached_list_are_dropped(empty_cache: Path) -> None:
-    """A blank entry in the cache file matches no program, so it is left out."""
+    """An empty entry in the cache file matches no program, so it is left out."""
     empty_cache.mkdir()
     (empty_cache / "names.json").write_text('["a", ""]', encoding="utf-8")
 
@@ -79,14 +92,19 @@ def test_empty_names_in_a_cached_list_are_dropped(empty_cache: Path) -> None:
 @pytest.mark.parametrize(
     "content",
     [
-        pytest.param("not json", id="not_json"),
-        pytest.param('{"a": true}', id="not_a_list"),
-        pytest.param('["a", 7]', id="list_holding_a_non_string"),
+        pytest.param(b"not json", id="not_json"),
+        pytest.param(b'{"a": true}', id="not_a_list"),
+        pytest.param(b'["a", 7]', id="list_holding_a_non_string"),
+        pytest.param(b'["caf\xe9"]', id="text_outside_utf_8"),
+        pytest.param(b"[" + b"1" * 5000 + b"]", id="integer_past_4300_digits"),
+        pytest.param(
+            b"[" * 100_000 + b"]" * 100_000, id="nesting_past_the_recursion_limit"
+        ),
     ],
 )
-def test_damaged_cache_loads_as_none(empty_cache: Path, content: str) -> None:
-    """A cache file of another shape is passed over whole."""
+def test_damaged_cache_loads_as_none(empty_cache: Path, content: bytes) -> None:
+    """A cache file of another shape or encoding is passed over whole."""
     empty_cache.mkdir()
-    (empty_cache / "names.json").write_text(content, encoding="utf-8")
+    (empty_cache / "names.json").write_bytes(content)
 
     assert load_names("names.json") is None

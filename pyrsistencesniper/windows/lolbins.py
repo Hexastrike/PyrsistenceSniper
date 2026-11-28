@@ -4,14 +4,13 @@ from __future__ import annotations
 
 from pyrsistencesniper.core.reference import fetch_json, load_names, store_names
 
-LOLBAS_URL = "https://lolbas-project.github.io/api/lolbas.json"
-
+_LOLBAS_URL = "https://lolbas-project.github.io/api/lolbas.json"
 _CACHE_NAME = "lolbins.json"
 
 
 def download_lolbins() -> str:
     """Download the LOLBAS names into the user cache and say what was stored."""
-    payload = fetch_json(LOLBAS_URL)
+    payload = fetch_json(_LOLBAS_URL)
     if not isinstance(payload, list):
         raise ValueError(
             f"Unexpected LOLBAS payload type: {type(payload)!r} (expected list)"
@@ -21,7 +20,7 @@ def download_lolbins() -> str:
         name.strip().lower()
         for entry in payload
         if isinstance(entry, dict)
-        and isinstance((name := entry.get("Name")), str)
+        and isinstance(name := entry.get("Name"), str)
         and name.strip()
     }
     if not names:

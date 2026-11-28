@@ -23,7 +23,15 @@ _HIGH_RISK_EXTENSIONS: tuple[str, ...] = (
     ".cmd",
     ".ps1",
 )
-_OPEN_COMMAND: tuple[str, ...] = ("shell", "open", "command")
+
+
+def _is_progid(default_value: str) -> bool:
+    """Report whether an extension key's default value is the name of a ProgID key."""
+    return (
+        bool(default_value)
+        and "\\" not in default_value
+        and not default_value.startswith('"')
+    )
 
 
 @register_plugin
@@ -43,37 +51,54 @@ class FileAssociationHijack(WindowsPlugin):
     )
 
     def run(self) -> list[Finding]:
-        """Report the open command behind every high-risk extension, per hive."""
+        """Report each class root's open commands, user ProgIDs over the machine's."""
         findings: list[Finding] = []
+        machine_progids: dict[str, str] = {}
         for root in self.context.class_roots():
-            # Two extensions often share one ProgID, whose command is one finding.
-            by_path: dict[str, Finding] = {}
-            for extension in _HIGH_RISK_EXTENSIONS:
-                for class_key in self._handler_keys(root, extension):
-                    finding = self._open_command(root, class_key)
-                    if finding is not None:
-                        by_path.setdefault(finding.path, finding)
-            findings.extend(by_path.values())
+            progids = machine_progids | self._progids(root)
+            if not root.username:
+                machine_progids = progids
+            findings.extend(self._open_commands(root, progids))
         return findings
 
-    def _handler_keys(self, root: ClassRoot, extension: str) -> list[str]:
-        """Return the class keys whose open command governs one extension."""
-        progid = self.registry.default_value(
-            root.hive, registry_key_join(root.key_path, extension)
+    def _progids(self, root: ClassRoot) -> dict[str, str]:
+        """Map each high-risk extension to the ProgID its key in a class root names."""
+        progids: dict[str, str] = {}
+        for extension in _HIGH_RISK_EXTENSIONS:
+            default_value = self.registry.default_value(
+                root.hive, registry_key_join(root.key_path, extension)
+            )
+            if _is_progid(default_value):
+                progids[extension] = default_value
+        return progids
+
+    def _open_commands(self, root: ClassRoot, progids: dict[str, str]) -> list[Finding]:
+        """Return the open commands a root registers on the extensions and ProgIDs."""
+        class_keys = dict.fromkeys(
+            class_key
+            for extension in _HIGH_RISK_EXTENSIONS
+            for class_key in (extension, progids.get(extension, ""))
+            if class_key
         )
-        if not progid or "\\" in progid or progid.startswith('"'):
-            return [extension]
-        return [extension, progid]
+        findings: list[Finding] = []
+        for class_key in class_keys:
+            finding = self._open_command(root, class_key)
+            if finding is not None:
+                findings.append(finding)
+        return findings
 
     def _open_command(self, root: ClassRoot, class_key: str) -> Finding | None:
         """Return the open command registered under one class key, if there is one."""
         command = self.registry.default_value(
-            root.hive, registry_key_join(root.key_path, class_key, *_OPEN_COMMAND)
+            root.hive,
+            registry_key_join(root.key_path, class_key, r"shell\open\command"),
         )
         if not command:
             return None
         return self.make_finding(
-            path=registry_key_join(root.canonical_path, class_key, *_OPEN_COMMAND),
+            path=registry_key_join(
+                root.canonical_path, class_key, r"shell\open\command"
+            ),
             value=command,
             access=root.access,
         )

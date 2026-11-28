@@ -1,20 +1,79 @@
-"""T1574.001 checks that only declare the value naming a file one component uses."""
+"""T1574.001 checks of the registry values naming a file one Windows component uses."""
 
 from __future__ import annotations
 
-from pyrsistencesniper.core.models import CheckDefinition
+from typing import NamedTuple
+
+from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
+from pyrsistencesniper.windows.registry import RegistryNode
 
-# A check belongs here when it is filed under T1574.001 and is nothing but the
-# registry targets of one Windows component. A family with a subject of its own
-# (the KnownDLLs list, the .NET profilers) has its own module, and so has each
-# check filed under the parent technique (content_index_dll.py, snmp_extension.py).
-#
-# A class ends in Dll when its value names one module and in Dlls when the check
-# can report several. DiagTrackListenerTraceFile is named for the trace file
-# its value holds, although its id says dll.
+_CURRENT_VERSION_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+_WINSOCK_PARAMETERS_KEY = r"SYSTEM\{controlset}\Services\WinSock2\Parameters"
+
+_HH_EXE_CLASS = "{52A2AAAE-085D-4187-97EA-8C30DB990436}"
+_HHCTRL_OBJECT_CLASS = "{adb880a6-d8ff-11cf-9377-00aa003b7a11}"
+
+_MTXOCI_KEY = r"Microsoft\MSDTC\MTxOCI"
+_ORACLE_NAME_BUFFER_SIZE = 0x101
+_ORACLE_NAME_MAX_BYTES = _ORACLE_NAME_BUFFER_SIZE - 1
+_ORACLE_LIBRARY_PATH_MAX = 260
+_DWORD_SIZE = 4
+
+
+class _OracleLibrary(NamedTuple):
+    """An MTxOCI Oracle client DLL: its name value, folder value and fallback name."""
+
+    name_value: str
+    folder_value: str
+    fallback_name: str
+
+
+_ORACLE_LIBRARIES: tuple[_OracleLibrary, ...] = (
+    _OracleLibrary("OracleXaLib", "OracleXaLibPath", "xa73.dll"),
+    _OracleLibrary("OracleSqlLib", "OracleSqlLibPath", "SQLLib18.dll"),
+    _OracleLibrary("OracleOciLib", "OracleOciLibPath", "ociw32.dll"),
+)
+
+
+def _oracle_file_name(name_data: object) -> str | None:
+    """Return the name mtxoci.dll keeps of a 257-byte read, None for a failed read."""
+    if isinstance(name_data, int):
+        name_data = name_data.to_bytes(_DWORD_SIZE, "little", signed=name_data < 0)
+    if isinstance(name_data, bytes):
+        if len(name_data) > _ORACLE_NAME_BUFFER_SIZE:
+            return None
+        kept_bytes = name_data[:_ORACLE_NAME_MAX_BYTES]
+        name_bytes = kept_bytes.split(b"\0", 1)[0]
+        return name_bytes.decode("cp1252", errors="replace")
+    if isinstance(name_data, list):
+        names = [str(name) for name in name_data]
+        terminated = "\0".join([*names, "", ""])
+        if len(terminated) > _ORACLE_NAME_BUFFER_SIZE:
+            return None
+        return names[0] if names else ""
+    if isinstance(name_data, str) and len(name_data) < _ORACLE_NAME_BUFFER_SIZE:
+        return name_data.split("\0", 1)[0]
+    return None
+
+
+def _oracle_library_files(mtxoci: RegistryNode) -> list[tuple[str, str]]:
+    """Return the file mtxoci.dll loads per name value, none if folder or join fails."""
+    library_files: list[tuple[str, str]] = []
+    for library in _ORACLE_LIBRARIES:
+        folder = mtxoci.get(library.folder_value)
+        if not isinstance(folder, str):
+            return []
+        file_name = _oracle_file_name(mtxoci.get(library.name_value))
+        if file_name is None:
+            file_name = library.fallback_name
+        library_file = f"{folder}\\{file_name}"
+        if len(library_file) > _ORACLE_LIBRARY_PATH_MAX:
+            return []
+        library_files.append((library.name_value, library_file))
+    return library_files
 
 
 @register_plugin
@@ -31,7 +90,7 @@ class NldpDll(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\NlsData",
+                path=rf"{_CURRENT_VERSION_KEY}\NlsData",
                 values="DllOverridePath",
                 scope=HiveScope.HKLM,
             ),
@@ -41,21 +100,22 @@ class NldpDll(WindowsPlugin):
 
 @register_plugin
 class ChmHelperDll(WindowsPlugin):
-    """Reports the Location value of the HtmlHelp Author key."""
+    """Reports the location value of each user's HtmlHelp Author key."""
 
     definition = CheckDefinition(
         id="chm_helper_dll",
         technique="CHM Helper DLL",
         mitre_id="T1574.001",
         description=(
-            "The HtmlHelp Author Location value names a DLL loaded when a compiled "
-            "HTML help (.chm) file is opened."
+            "The location value of a user's HtmlHelp Author key names a DLL that "
+            "hhctrl.ocx, the HTML Help control, loads into that user's HTML Help "
+            "viewer when a compiled HTML help (.chm) file is opened."
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\HtmlHelp Author",
-                values="Location",
-                scope=HiveScope.HKLM,
+                path=r"Software\Microsoft\HtmlHelp Author",
+                values="location",
+                scope=HiveScope.HKU,
             ),
         ),
     )
@@ -63,26 +123,25 @@ class ChmHelperDll(WindowsPlugin):
 
 @register_plugin
 class HhctrlOcxDll(WindowsPlugin):
-    """Reports the InprocServer32 of the hhctrl.ocx class, machine and per user."""
+    """Reports the InprocServer32 of both HHCtrl classes, machine and per user."""
 
     definition = CheckDefinition(
         id="hhctrl_ocx_dll",
         technique="hhctrl.ocx DLL Override",
         mitre_id="T1574.001",
         description=(
-            "The InprocServer32 of the hhctrl.ocx CLSID names the DLL loaded whenever "
-            "HTML Help content is rendered."
+            f"hh.exe loads the InprocServer32 DLL of the HHCtrl class {_HH_EXE_CLASS} "
+            "to open every compiled HTML help (.chm) file, and a help page embedding "
+            f"the HHCtrl ActiveX control loads that of {_HHCTRL_OBJECT_CLASS}."
         ),
-        targets=(
+        targets=tuple(
             RegistryTarget(
-                path=(
-                    r"SOFTWARE\Classes\CLSID"
-                    r"\{adb880a6-d8ff-11cf-9377-00aa003b7a11}\InprocServer32"
-                ),
+                path=rf"SOFTWARE\Classes\CLSID\{html_help_class}\InprocServer32",
                 values="(Default)",
                 scope=HiveScope.BOTH,
                 include_wow64=True,
-            ),
+            )
+            for html_help_class in (_HH_EXE_CLASS, _HHCTRL_OBJECT_CLASS)
         ),
     )
 
@@ -101,7 +160,7 @@ class AutodialDll(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Services\WinSock2\Parameters",
+                path=_WINSOCK_PARAMETERS_KEY,
                 values="AutodialDLL",
                 scope=HiveScope.HKLM,
             ),
@@ -155,21 +214,23 @@ class ServerLevelPluginDll(WindowsPlugin):
 
 @register_plugin
 class CryptoExpoOffloadDll(WindowsPlugin):
-    """Reports the ExpoOffload value of the Cryptography Offload key."""
+    """Reports the ExpoOffload value of the Cryptography Offload key, in both views."""
 
     definition = CheckDefinition(
         id="crypto_expo_offload",
         technique="Crypto ExpoOffload DLL",
         mitre_id="T1574.001",
         description=(
-            "The ExpoOffload value names a DLL the cryptography subsystem loads for "
-            "exponentiation offloading."
+            "The ExpoOffload value names a DLL the Microsoft RSA and DSS cryptographic "
+            "providers load to offload modular exponentiation. A 32-bit process reads "
+            "the key's Wow6432Node copy."
         ),
         targets=(
             RegistryTarget(
                 path=r"SOFTWARE\Microsoft\Cryptography\Offload",
                 values="ExpoOffload",
                 scope=HiveScope.HKLM,
+                include_wow64=True,
             ),
         ),
     )
@@ -199,25 +260,38 @@ class Direct3dDll(WindowsPlugin):
 
 @register_plugin
 class MsdtcXaDlls(WindowsPlugin):
-    """Reports the OracleXaLib and OracleOciLib values of the MSDTC MTxOCI key."""
+    """Reports the Oracle XA, SQL and OCI DLLs mtxoci.dll loads, in both views."""
 
     definition = CheckDefinition(
         id="msdtc_xa_dll",
         technique="MSDTC XA DLL",
         mitre_id="T1574.001",
         description=(
-            "The OracleXaLib and OracleOciLib values name the XA DLLs the Distributed "
-            "Transaction Coordinator loads into the MSDTC service, which runs as "
-            "Network Service by default."
-        ),
-        targets=(
-            RegistryTarget(
-                path=r"SOFTWARE\Microsoft\MSDTC\MTxOCI",
-                values=("OracleXaLib", "OracleOciLib"),
-                scope=HiveScope.HKLM,
-            ),
+            "mtxoci.dll loads the Oracle client DLLs that the MTxOCI key's "
+            "OracleXaLib, OracleSqlLib and OracleOciLib values name, each from the "
+            "folder of its LibPath value, into the MSDTC service, which runs as "
+            "Network Service by default, and into each process using Oracle in a "
+            "distributed transaction. Windows ships none of the default files. A "
+            "32-bit process reads the key's Wow6432Node copy."
         ),
     )
+
+    def run(self) -> list[Finding]:
+        """Report the file mtxoci.dll loads for each Oracle name value, in each view."""
+        findings: list[Finding] = []
+        for view_key in (_MTXOCI_KEY, rf"Wow6432Node\{_MTXOCI_KEY}"):
+            mtxoci = self.context.machine_key("SOFTWARE", view_key)
+            if mtxoci is None:
+                continue
+            findings.extend(
+                self.make_finding(
+                    path=rf"HKLM\SOFTWARE\{view_key}\{name_value}",
+                    value=library_file,
+                    access=AccessLevel.SYSTEM,
+                )
+                for name_value, library_file in _oracle_library_files(mtxoci)
+            )
+        return findings
 
 
 @register_plugin
@@ -233,12 +307,13 @@ class DiagTrackListenerTraceFile(WindowsPlugin):
             "boot-time telemetry trace session writes its events to, as SYSTEM. It is "
             "a trace log: a changed value redirects that write and loads no code."
         ),
-        targets=(
+        targets=tuple(
             RegistryTarget(
-                path=r"SYSTEM\{controlset}\Control\WMI\Autologger\DiagTrack-Listener",
+                path=rf"SYSTEM\{{controlset}}\Control\WMI\Autologger\{session}",
                 values="FileName",
                 scope=HiveScope.HKLM,
-            ),
+            )
+            for session in ("DiagTrack-Listener", "AutoLogger-Diagtrack-Listener")
         ),
     )
 
@@ -289,21 +364,24 @@ class SearchIndexerDll(WindowsPlugin):
 
 @register_plugin
 class KnownManagedDebuggingDlls(WindowsPlugin):
-    """Reports the KnownManagedDebuggingDlls value of the .NETFramework key."""
+    """Reports each DLL the KnownManagedDebuggingDlls key lists, in both views."""
 
     definition = CheckDefinition(
         id="known_managed_debugging_dlls",
         technique="Known Managed Debugging DLLs",
         mitre_id="T1574.001",
         description=(
-            "KnownManagedDebuggingDlls lists DLLs loaded whenever .NET managed "
-            "debugging is started."
+            "Each value name of the KnownManagedDebuggingDlls key is a .NET data "
+            "access DLL that dbgcore.dll and dbgeng.dll trust to load into a process "
+            "dumping or debugging managed code, such as Windows Error Reporting after "
+            "a crash. A 32-bit process reads the key's Wow6432Node copy."
         ),
         targets=(
             RegistryTarget(
-                path=r"SOFTWARE\Microsoft\.NETFramework",
-                values="KnownManagedDebuggingDlls",
+                path=rf"{_CURRENT_VERSION_KEY}\KnownManagedDebuggingDlls",
                 scope=HiveScope.HKLM,
+                include_wow64=True,
+                report_names=True,
             ),
         ),
     )
@@ -311,7 +389,7 @@ class KnownManagedDebuggingDlls(WindowsPlugin):
 
 @register_plugin
 class MiniDumpAuxiliaryDlls(WindowsPlugin):
-    """Reports the auxiliary DLL registered for every MiniDumpAuxiliaryDlls module."""
+    """Reports the auxiliary DLL of every MiniDumpAuxiliaryDlls trigger, both views."""
 
     definition = CheckDefinition(
         id="minidump_auxiliary_dlls",
@@ -319,18 +397,16 @@ class MiniDumpAuxiliaryDlls(WindowsPlugin):
         mitre_id="T1574.001",
         description=(
             "Each MiniDumpAuxiliaryDlls value pairs a trigger module, the value name "
-            "that ends the reported path, with the auxiliary DLL dbghelp loads into "
-            "the dumping process when that module is present. The auxiliary DLL runs "
-            "during every crash dump, so registering one here provides code "
-            "execution."
+            "that ends the reported path, with the auxiliary DLL that dbgcore.dll "
+            "loads into any process writing a dump of a process holding that module, "
+            "such as Windows Error Reporting after a crash. A 32-bit process reads the "
+            "key's Wow6432Node copy."
         ),
         targets=(
             RegistryTarget(
-                path=(
-                    r"SOFTWARE\Microsoft\Windows NT"
-                    r"\CurrentVersion\MiniDumpAuxiliaryDlls"
-                ),
+                path=rf"{_CURRENT_VERSION_KEY}\MiniDumpAuxiliaryDlls",
                 scope=HiveScope.HKLM,
+                include_wow64=True,
             ),
         ),
     )
@@ -338,7 +414,7 @@ class MiniDumpAuxiliaryDlls(WindowsPlugin):
 
 @register_plugin
 class Mapi32Dlls(WindowsPlugin):
-    """Reports the DLLPathEx and DLLPath of every mail client, in both views."""
+    """Reports the DLLPathEx and DLLPath of every mail client."""
 
     definition = CheckDefinition(
         id="mapi32_dll_path",
@@ -347,8 +423,8 @@ class Mapi32Dlls(WindowsPlugin):
         description=(
             "Every mail client registers its MAPI provider in a subkey of "
             "Clients\\Mail, where DLLPathEx (or the legacy DLLPath) names the DLL "
-            "loaded by every process that initializes MAPI, such as Outlook or any "
-            "application that sends mail."
+            "loaded by every process that initializes MAPI with that client, such as "
+            "Outlook or any application that sends mail."
         ),
         targets=(
             RegistryTarget(
@@ -356,7 +432,6 @@ class Mapi32Dlls(WindowsPlugin):
                 values=("DLLPathEx", "DLLPath"),
                 scope=HiveScope.HKLM,
                 recurse=True,
-                include_wow64=True,
             ),
         ),
     )
@@ -376,10 +451,7 @@ class GpExtensionDlls(WindowsPlugin):
         ),
         targets=(
             RegistryTarget(
-                path=(
-                    r"SOFTWARE\Microsoft\Windows NT"
-                    r"\CurrentVersion\Winlogon\GPExtensions"
-                ),
+                path=rf"{_CURRENT_VERSION_KEY}\Winlogon\GPExtensions",
                 values="DllName",
                 scope=HiveScope.HKLM,
                 recurse=True,
@@ -401,24 +473,13 @@ class WinsockNamespaceProviderDlls(WindowsPlugin):
             "catalog, are loaded for name resolution into any process that uses the "
             "network."
         ),
-        targets=(
+        targets=tuple(
             RegistryTarget(
-                path=(
-                    r"SYSTEM\{controlset}\Services\WinSock2\Parameters"
-                    r"\NameSpace_Catalog5\Catalog_Entries"
-                ),
+                path=rf"{_WINSOCK_PARAMETERS_KEY}\NameSpace_Catalog5\{catalog}",
                 values="LibraryPath",
                 scope=HiveScope.HKLM,
                 recurse=True,
-            ),
-            RegistryTarget(
-                path=(
-                    r"SYSTEM\{controlset}\Services\WinSock2\Parameters"
-                    r"\NameSpace_Catalog5\Catalog_Entries64"
-                ),
-                values="LibraryPath",
-                scope=HiveScope.HKLM,
-                recurse=True,
-            ),
+            )
+            for catalog in ("Catalog_Entries", "Catalog_Entries64")
         ),
     )

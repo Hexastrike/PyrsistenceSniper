@@ -10,14 +10,14 @@ from pyrsistencesniper.plugins.windows.T1137.office_test_dll import OfficeTestDl
 from .conftest import make_node, make_plugin, make_user_profiles, setup_keys
 
 _NATIVE_KEY = r"Microsoft\Office Test\Special\Perf"
-_REDIRECTED_KEY = r"Wow6432Node\Microsoft\Office Test\Special\Perf"
-_USER_KEY = r"SOFTWARE\Microsoft\Office Test\Special\Perf"
+_PERF_DLL = r"C:\evil_officetest.dll"
+_USERNAME = "alice"
 
 
 def _scan(tmp_path: Path, keys: dict[str, object]) -> list[Finding]:
     """Run the check for one user over hives answering only the given keys."""
     plugin = make_plugin(
-        OfficeTestDll, tmp_path, user_profiles=make_user_profiles("alice")
+        OfficeTestDll, tmp_path, user_profiles=make_user_profiles(_USERNAME)
     )
     setup_keys(plugin, keys)
     return plugin.run()
@@ -29,45 +29,57 @@ def _dll(path: str) -> object:
 
 
 def test_machine_perf_key_dll_is_reported(tmp_path: Path) -> None:
-    """A DLL planted in the Office Test Perf key produces an HKLM finding."""
-    (finding,) = _scan(tmp_path, {_NATIVE_KEY: _dll(r"C:\evil_officetest.dll")})
+    """A DLL in the machine Perf key is reported under HKLM with system access."""
+    (finding,) = _scan(tmp_path, {_NATIVE_KEY: _dll(_PERF_DLL)})
 
-    assert finding.path == r"HKLM\SOFTWARE\Microsoft\Office Test\Special\Perf"
-    assert finding.value == r"C:\evil_officetest.dll"
+    assert finding.path == rf"HKLM\SOFTWARE\{_NATIVE_KEY}"
+    assert finding.value == _PERF_DLL
     assert finding.access_gained is AccessLevel.SYSTEM
     assert finding.check_id == "office_test_dll"
 
 
+def test_finding_describes_the_32_bit_copy_as_the_machine_keys(tmp_path: Path) -> None:
+    """A Perf key finding states that 32-bit Office reads the machine key's copy."""
+    (finding,) = _scan(tmp_path, {_NATIVE_KEY: _dll(_PERF_DLL)})
+
+    assert finding.description == (
+        "The undocumented Office Test\\Special\\Perf key names a DLL Office "
+        "applications load at startup, and 32-bit Office reads the machine key's "
+        "Wow6432Node copy. The key exists only where something other than Office "
+        "created it."
+    )
+
+
 def test_both_machine_views_are_reported_separately(tmp_path: Path) -> None:
-    """32-bit Office reads the redirected Perf key, a distinct location on disk."""
+    """The native and the 32-bit machine Perf keys are each reported."""
+    native_dll = r"C:\evil\native.dll"
+    wow64_dll = r"C:\evil\wow64.dll"
+    redirected_key = rf"Wow6432Node\{_NATIVE_KEY}"
+
     findings = _scan(
-        tmp_path,
-        {
-            _NATIVE_KEY: _dll(r"C:\evil\native.dll"),
-            _REDIRECTED_KEY: _dll(r"C:\evil\wow64.dll"),
-        },
+        tmp_path, {_NATIVE_KEY: _dll(native_dll), redirected_key: _dll(wow64_dll)}
     )
 
     assert [(finding.path, finding.value) for finding in findings] == [
-        (r"HKLM\SOFTWARE\Microsoft\Office Test\Special\Perf", r"C:\evil\native.dll"),
-        (
-            r"HKLM\SOFTWARE\Wow6432Node\Microsoft\Office Test\Special\Perf",
-            r"C:\evil\wow64.dll",
-        ),
+        (rf"HKLM\SOFTWARE\{_NATIVE_KEY}", native_dll),
+        (rf"HKLM\SOFTWARE\{redirected_key}", wow64_dll),
     ]
 
 
 def test_per_user_perf_key_dll_is_reported_as_user_access(tmp_path: Path) -> None:
-    """The per-user copy of the Perf key needs no administrative rights to write."""
-    (finding,) = _scan(tmp_path, {_USER_KEY: _dll(r"C:\Users\alice\perf.dll")})
+    """A DLL in the user's own Perf key is reported with user access."""
+    user_dll = rf"C:\Users\{_USERNAME}\perf.dll"
+    user_key = rf"SOFTWARE\{_NATIVE_KEY}"
 
-    assert finding.path == r"HKU\alice\SOFTWARE\Microsoft\Office Test\Special\Perf"
-    assert finding.value == r"C:\Users\alice\perf.dll"
+    (finding,) = _scan(tmp_path, {user_key: _dll(user_dll)})
+
+    assert finding.path == rf"HKU\{_USERNAME}\{user_key}"
+    assert finding.value == user_dll
     assert finding.access_gained is AccessLevel.USER
 
 
-def test_absent_perf_key_stays_quiet(tmp_path: Path) -> None:
-    """A clean host has no Perf key in either view, so nothing is reported."""
+def test_image_without_a_perf_key_yields_no_finding(tmp_path: Path) -> None:
+    """An image holding no Perf key in either view yields no finding."""
     findings = _scan(
         tmp_path,
         {r"Microsoft\Office\16.0\Word": _dll(r"C:\Program Files\Office\winword.exe")},

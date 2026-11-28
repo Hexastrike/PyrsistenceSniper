@@ -7,22 +7,28 @@ from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
 from pyrsistencesniper.windows.context import ClassRoot
 from pyrsistencesniper.windows.paths import expand_env_vars
-from pyrsistencesniper.windows.registry import (
-    registry_key_join,
-    registry_value_strings,
-)
+from pyrsistencesniper.windows.registry import registry_key_join, registry_value_strings
 
 _RECYCLE_BIN_KEY = r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}"
-_VERBS: tuple[str, ...] = ("open", "empty", "explore")
-_HANDLER_KEYS: tuple[str, ...] = (
-    r"shellex\ContextMenuHandlers",
-    r"shellex\DragDropHandlers",
+_VERB_COMMAND_KEYS: tuple[str, ...] = (
+    rf"{_RECYCLE_BIN_KEY}\shell\open\command",
+    rf"{_RECYCLE_BIN_KEY}\shell\empty\command",
+    rf"{_RECYCLE_BIN_KEY}\shell\explore\command",
 )
+_HANDLER_TYPE_KEYS: tuple[str, ...] = (
+    rf"{_RECYCLE_BIN_KEY}\shellex\ContextMenuHandlers",
+    rf"{_RECYCLE_BIN_KEY}\shellex\DragDropHandlers",
+)
+
+
+def _names_class_or_file(text: str) -> bool:
+    """Report whether a handler string names a class by CLSID or a file by path."""
+    return text.startswith("{") or "\\" in text
 
 
 @register_plugin
 class RecycleBinComExtension(WindowsPlugin):
-    """Reports verb commands and extension handlers set on the Recycle Bin class."""
+    """Reports Recycle Bin verb commands and handlers, also those named by key alone."""
 
     definition = CheckDefinition(
         id="recycle_bin_com_extension",
@@ -30,72 +36,83 @@ class RecycleBinComExtension(WindowsPlugin):
         mitre_id="T1546.015",
         description=(
             "Shell verb commands and shell extension handlers registered on the "
-            "Recycle Bin's CLSID run in Explorer when a user opens, empties or "
-            "right-clicks the Recycle Bin. A registration in a user's own classes "
-            "overrides the machine's and needs no administrator rights."
+            "Recycle Bin's CLSID run when a user opens, empties or right-clicks the "
+            "Recycle Bin or right-drags files onto it: in Explorer from the native "
+            "view, and in 32-bit programs such as their file dialogs from the "
+            "Wow6432Node view. A registration in a user's own classes overrides the "
+            "machine's and needs no administrator rights."
         ),
     )
 
-    # Hand-written because a handler may be registered by key name alone, with
-    # no value at all, which a target selecting values cannot report.
     def run(self) -> list[Finding]:
-        """Report what the machine and each user registered on the Recycle Bin."""
+        """Report what the machine and each user registered, in both views."""
         findings: list[Finding] = []
-        for root in self.context.class_roots():
-            for verb in _VERBS:
-                findings.extend(
-                    self.make_finding(path=path, value=command, access=root.access)
-                    for path, command in self._default_values(
-                        root, rf"{_RECYCLE_BIN_KEY}\shell\{verb}\command"
-                    )
-                )
-            for handler_key in _HANDLER_KEYS:
-                findings.extend(
-                    self._handlers(root, rf"{_RECYCLE_BIN_KEY}\{handler_key}")
-                )
+        for class_root in self.context.class_roots():
+            findings.extend(self._view_findings(class_root, wow64=False))
+            findings.extend(self._view_findings(class_root.wow64_view(), wow64=True))
         return findings
 
-    def _default_values(self, root: ClassRoot, key: str) -> list[tuple[str, str]]:
-        """Return the reported path and each string of one key's default value."""
-        node = self.registry.open_key(root.hive, registry_key_join(root.key_path, key))
+    def _view_findings(self, view: ClassRoot, wow64: bool) -> list[Finding]:
+        """Report the verb commands and handlers one view of a class root registers."""
+        findings: list[Finding] = []
+        for command_key in _VERB_COMMAND_KEYS:
+            findings.extend(self._verb_commands(view, command_key))
+        for handler_type_key in _HANDLER_TYPE_KEYS:
+            findings.extend(self._handlers(view, handler_type_key, wow64))
+        return findings
+
+    def _verb_commands(self, view: ClassRoot, command_key: str) -> list[Finding]:
+        """Report each string the default value of one verb's command key holds."""
+        node = self.registry.open_key(
+            view.hive, registry_key_join(view.key_path, command_key)
+        )
         if node is None:
             return []
-        path = f"{root.canonical_path}\\{key}"
-        return [(path, text) for text in registry_value_strings(node.get("(Default)"))]
+        return [
+            self.make_finding(
+                path=f"{view.canonical_path}\\{command_key}",
+                value=command,
+                access=view.access,
+            )
+            for command in registry_value_strings(node.get("(Default)"))
+        ]
 
-    # A handler subkey names its class in its key name or in its default value,
-    # and the other half is often a caption. Only what names a class or a file
-    # is reported, and both halves are when they name different things.
-    def _handlers(self, root: ClassRoot, handlers_key: str) -> list[Finding]:
-        """Report every handler one shellex key of a class root registers."""
+    def _handlers(
+        self, view: ClassRoot, handler_type_key: str, wow64: bool
+    ) -> list[Finding]:
+        """Report each class or file a handler names by key name or default value."""
         handlers = self.registry.open_key(
-            root.hive, registry_key_join(root.key_path, handlers_key)
+            view.hive, registry_key_join(view.key_path, handler_type_key)
         )
         if handlers is None:
             return []
-        handlers_path = f"{root.canonical_path}\\{handlers_key}"
+        handlers_path = f"{view.canonical_path}\\{handler_type_key}"
         findings: list[Finding] = []
-        for handler, node in handlers.children():
+        for handler_name, handler in handlers.children():
+            handler_path = f"{handlers_path}\\{handler_name}"
             named = [
-                (f"{handlers_path}\\{handler}\\(Default)", text)
-                for text in registry_value_strings(node.get("(Default)"))
-                if text.startswith("{") or "\\" in text
+                (f"{handler_path}\\(Default)", text)
+                for text in registry_value_strings(handler.get("(Default)"))
+                if _names_class_or_file(text)
             ]
-            registered = {text.casefold() for _path, text in named}
-            if handler.startswith("{") and handler.casefold() not in registered:
-                named.insert(0, (f"{handlers_path}\\{handler}", handler))
+            named_by_value = {
+                class_or_file.casefold() for _path, class_or_file in named
+            }
+            if (
+                handler_name.startswith("{")
+                and handler_name.casefold() not in named_by_value
+            ):
+                named.insert(0, (handler_path, handler_name))
             findings.extend(
                 self.make_finding(
                     path=path,
-                    value=code,
-                    access=root.access,
-                    resolve_target=self._server(root, code),
+                    value=class_or_file,
+                    access=view.access,
+                    resolve_target=expand_env_vars(
+                        self.context.view_inproc_server(view, class_or_file, wow64),
+                        view.username,
+                    ),
                 )
-                for path, code in named
+                for path, class_or_file in named
             )
         return findings
-
-    def _server(self, root: ClassRoot, clsid: str) -> str:
-        """Return the DLL a handler CLSID loads, its own class root asked first."""
-        own = self.registry.inproc_server(clsid, [(root.hive, root.key_path)])
-        return expand_env_vars(own or self.context.inproc_server(clsid), root.username)

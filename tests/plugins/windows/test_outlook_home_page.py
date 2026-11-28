@@ -35,7 +35,7 @@ def _scan(tmp_path: Path, keys: dict[str, object]) -> list[Finding]:
 
 
 def test_folder_url_is_reported_for_the_mailbox_owner(tmp_path: Path) -> None:
-    """A WebView URL runs in the mailbox owner's context, so it is USER access."""
+    """A folder's WebView URL is reported for its profile owner with user access."""
     (finding,) = _scan(tmp_path, {_WEBVIEW_KEY: _webview(Inbox={"URL": _URL})})
 
     assert finding.path == rf"HKU\alice\{_WEBVIEW_KEY}\Inbox\URL"
@@ -70,8 +70,8 @@ def test_image_without_user_hives_reports_nothing(tmp_path: Path) -> None:
     assert make_plugin(OutlookHomePage, tmp_path).run() == []
 
 
-def test_folder_without_a_url_is_not_reported(tmp_path: Path) -> None:
-    """A WebView folder key without a URL loads nothing and is not persistence."""
+def test_folder_without_a_url_yields_no_finding(tmp_path: Path) -> None:
+    """A WebView folder key holding no URL, or a blank one, yields no finding."""
     findings = _scan(
         tmp_path,
         {_WEBVIEW_KEY: _webview(Inbox={"Flags": 1}, Calendar={"URL": "   "})},
@@ -80,6 +80,6 @@ def test_folder_without_a_url_is_not_reported(tmp_path: Path) -> None:
     assert findings == []
 
 
-def test_webview_key_without_folders_stays_quiet(tmp_path: Path) -> None:
-    """An Outlook profile that never set a home page carries no folder subkey."""
+def test_webview_key_without_folders_yields_no_finding(tmp_path: Path) -> None:
+    """A WebView key holding no folder subkey yields no finding."""
     assert _scan(tmp_path, {_WEBVIEW_KEY: _webview()}) == []

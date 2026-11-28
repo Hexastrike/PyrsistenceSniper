@@ -7,11 +7,13 @@ import io
 import json
 import re
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from pyrsistencesniper.core.filesystem import io_path
 from pyrsistencesniper.core.models import (
     AccessLevel,
     ChangeEvidence,
@@ -31,14 +33,22 @@ from pyrsistencesniper.output import (
 )
 from pyrsistencesniper.output.rows import COLUMNS
 
-_BANG_RULE = "!" * 60
-_GROUP_RULE = "=" * 60
+from ..conftest import remove_over_length_tree
+
+_RULE_WIDTH = 60
+_INCOMPLETE_RULE = "!" * _RULE_WIDTH
+_GROUP_RULE = "=" * _RULE_WIDTH
+_LINES_THROUGH_CHECK_ID = 11
+
+_COLUMN_PADDING = 2
+_MAX_COLUMN_WIDTH = 60
 
 _FAILED_CHECK = CheckFailure(check_id="run_keys", error="OSError: bad cell")
 _LOST_SOURCE = SourceRecord(
     name="SYSTEM", status=SourceStatus.OPEN_FAILED, error="OSError: bad hive"
 )
 _READ_SOURCE = SourceRecord(name="SOFTWARE", status=SourceStatus.OPENED)
+_SURROGATE_ESCAPED_BYTE = b"\xff".decode("utf-8", "surrogateescape")
 
 
 def _finding(
@@ -91,7 +101,7 @@ def _payload(page: str, variable: str) -> Any:
     return json.loads(payload.group(1))
 
 
-def _html_data(report: ScanReport, variable: str = "DATA") -> Any:
+def _html_data(report: ScanReport, variable: str = "ROWS") -> Any:
     """Write the HTML report and return one of its JSON payloads."""
     return _payload(_html(report), variable)
 
@@ -115,8 +125,8 @@ def _findings_rows(report: ScanReport) -> list[dict[str, Any]]:
     return [dict(zip(header, row, strict=True)) for row in rows]
 
 
-def test_console_with_nothing_to_report_says_so_and_no_more() -> None:
-    """A scan that read every source and found nothing gets no integrity banner."""
+def test_console_of_a_clean_scan_without_findings_is_one_line() -> None:
+    """A scan that read every source and found nothing prints one line: No findings."""
     assert _console(_report(inventory=(_READ_SOURCE,))) == "No findings.\n"
 
 
@@ -129,14 +139,6 @@ def test_console_groups_findings_by_technique_and_counts_them() -> None:
     )
 
     assert _console(report) == (
-        f"\n{_GROUP_RULE}\n[T0000.001]  (1 finding(s))\n{_GROUP_RULE}\n"
-        "Path: /etc/cron.d/job\n"
-        "Value: /usr/bin/a\n"
-        "Description: \n"
-        "Access Gained: USER\n"
-        "Severity: MEDIUM\n"
-        "Check ID: \n"
-        "\n"
         f"\n{_GROUP_RULE}\n[T0000] Test (2 finding(s))\n{_GROUP_RULE}\n"
         "Hostname: HOST\n"
         "Path: HKLM\\Run\n"
@@ -154,7 +156,83 @@ def test_console_groups_findings_by_technique_and_counts_them() -> None:
         "Severity: MEDIUM\n"
         "Check ID: test_check\n"
         "\n"
+        f"\n{_GROUP_RULE}\n[T0000.001]  (1 finding(s))\n{_GROUP_RULE}\n"
+        "Path: /etc/cron.d/job\n"
+        "Value: /usr/bin/a\n"
+        "Description: \n"
+        "Access Gained: USER\n"
+        "Severity: MEDIUM\n"
+        "Check ID: \n"
+        "\n"
         "Total: 3 finding(s)\n"
+    )
+
+
+def test_console_lists_a_technique_ahead_of_its_sub_techniques() -> None:
+    """A technique is listed ahead of its sub-techniques, as MITRE orders them."""
+    report = _report(
+        Finding(mitre_id="T1547.001", technique="Registry Run Keys"),
+        Finding(mitre_id="T1547", technique="Boot or Logon Autostart Execution"),
+        Finding(mitre_id="T1546.015", technique="Component Object Model Hijacking"),
+    )
+
+    lines = _console(report).splitlines()
+
+    assert [line for line in lines if line.startswith("[T")] == [
+        "[T1546.015] Component Object Model Hijacking (1 finding(s))",
+        "[T1547] Boot or Logon Autostart Execution (1 finding(s))",
+        "[T1547.001] Registry Run Keys (1 finding(s))",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        pytest.param("evil.exe\rclean.exe", "evil.exe\\rclean.exe", id="return"),
+        pytest.param(
+            "evil.exe\nSeverity: INFO", "evil.exe\\nSeverity: INFO", id="newline"
+        ),
+        pytest.param("evil.exe\x1b[2K", "evil.exe\\x1b[2K", id="escape sequence"),
+        pytest.param("evil.exe\x9b2K", "evil.exe\\x9b2K", id="C1 control"),
+        pytest.param("evil.exe\x7f", "evil.exe\\x7f", id="delete"),
+        pytest.param("C:\\a\tb.exe", "C:\\a\tb.exe", id="tab kept"),
+    ],
+)
+def test_console_escapes_every_control_character_except_tab(
+    value: str, shown: str
+) -> None:
+    """Every control character except tab is shown as its escape on its line."""
+    lines = _console(_report(_finding(value=value))).splitlines()
+
+    assert [line for line in lines if line.startswith("Value: ")] == [f"Value: {shown}"]
+
+
+def test_console_escapes_the_control_characters_of_sources_and_failures() -> None:
+    """Names and errors taken from the image are shown escaped below the banners."""
+    source = SourceRecord(
+        name="NTUSER.DAT",
+        owner="alice\x1b[2K",
+        status=SourceStatus.OPEN_FAILED,
+        error="bad\rhive",
+    )
+    failure = CheckFailure(
+        check_id="ghost_task", artifact="C:\\Tasks\\Evil\nTask", error="bad\x07task"
+    )
+
+    assert _console(_report(inventory=(source,), failures=(failure,))) == (
+        f"\n{_INCOMPLETE_RULE}\n"
+        "SCAN INCOMPLETE: 1 source(s) could not be read\n"
+        f"{_INCOMPLETE_RULE}\n"
+        "NTUSER.DAT [alice\\x1b[2K]: OPEN_FAILED\n"
+        "  bad\\rhive\n"
+        "Checks reading these sources produced nothing, "
+        "so their findings are missing.\n"
+        f"\n{_INCOMPLETE_RULE}\n"
+        "SCAN INCOMPLETE: 1 check(s) or artifact(s) failed\n"
+        f"{_INCOMPLETE_RULE}\n"
+        "ghost_task artifact C:\\Tasks\\Evil\\nTask: bad\\x07task\n"
+        "These failed in whole or in part, so findings from them may be missing.\n"
+        "No findings.\n"
     )
 
 
@@ -171,7 +249,7 @@ def test_console_shows_what_resolution_and_the_timeline_established() -> None:
         references=("https://attack.mitre.org/techniques/T0000/",),
     )
 
-    assert _console(_report(finding)).splitlines()[11:] == [
+    assert _console(_report(finding)).splitlines()[_LINES_THROUGH_CHECK_ID:] == [
         f"SHA256: {'ab' * 32}",
         "Signer: Microsoft Windows",
         "Last Change: 2026-07-20 12:00:00 ($MFT)",
@@ -183,7 +261,48 @@ def test_console_shows_what_resolution_and_the_timeline_established() -> None:
 
 
 @pytest.mark.parametrize(
-    ("evidence", "line"),
+    ("resolved", "flag_lines"),
+    [
+        pytest.param({}, [], id="nothing resolved"),
+        pytest.param(
+            {"exists": False}, ["Flags: NOT_FOUND"], id="resolution came back empty"
+        ),
+        pytest.param(
+            {"exists": True, "is_lolbin": True}, ["Flags: LOLBin"], id="one flag"
+        ),
+        pytest.param(
+            {
+                "is_lolbin": False,
+                "is_builtin": False,
+                "is_in_os_directory": False,
+                "exists": True,
+            },
+            [],
+            id="present, plain binary",
+        ),
+        pytest.param(
+            {
+                "is_lolbin": True,
+                "is_builtin": True,
+                "is_in_os_directory": True,
+                "exists": False,
+            },
+            ["Flags: LOLBin, Builtin, OS_DIR, NOT_FOUND"],
+            id="every flag",
+        ),
+    ],
+)
+def test_console_flags_name_what_resolution_established(
+    resolved: dict[str, bool], flag_lines: list[str]
+) -> None:
+    """NOT_FOUND is claimed only for a target that was looked for and is missing."""
+    lines = _console(_report(_finding(**resolved))).splitlines()
+
+    assert [line for line in lines if line.startswith("Flags: ")] == flag_lines
+
+
+@pytest.mark.parametrize(
+    ("evidence", "reason_lines"),
     [
         (ChangeEvidence.NOT_RUN, []),
         (ChangeEvidence.NO_MATCH, ["Change Evidence: NO_MATCH"]),
@@ -191,24 +310,24 @@ def test_console_shows_what_resolution_and_the_timeline_established() -> None:
     ],
 )
 def test_console_says_why_an_undated_finding_is_undated(
-    evidence: ChangeEvidence, line: list[str]
+    evidence: ChangeEvidence, reason_lines: list[str]
 ) -> None:
-    """Without a change time the reason is shown, unless the timeline never ran."""
+    """An undated finding names the reason, except when the timeline was skipped."""
     lines = _console(_report(_finding(change_evidence=evidence))).splitlines()
 
-    assert lines[11:-2] == line
+    assert lines[_LINES_THROUGH_CHECK_ID:] == [*reason_lines, "", "Total: 1 finding(s)"]
 
 
-def test_console_reports_the_sources_that_were_not_read() -> None:
-    """An empty console report says which sources were never read, and why."""
+def test_console_reports_the_sources_the_scan_lost() -> None:
+    """An empty console report names each source the scan lost, and why."""
     absent = SourceRecord(
         name="SOFTWARE", status=SourceStatus.NOT_COLLECTED, essential=True
     )
 
     assert _console(_report(inventory=(_LOST_SOURCE, _READ_SOURCE, absent))) == (
-        f"\n{_BANG_RULE}\n"
-        "SCAN INCOMPLETE: 2 source(s) were not read\n"
-        f"{_BANG_RULE}\n"
+        f"\n{_INCOMPLETE_RULE}\n"
+        "SCAN INCOMPLETE: 2 source(s) could not be read\n"
+        f"{_INCOMPLETE_RULE}\n"
         "SYSTEM: OPEN_FAILED\n"
         "  OSError: bad hive\n"
         "SOFTWARE: NOT_COLLECTED\n"
@@ -227,18 +346,18 @@ def test_console_reports_failed_checks_and_lost_artifacts() -> None:
     )
 
     assert _console(_report(failures=failures)) == (
-        f"\n{_BANG_RULE}\n"
-        "SCAN INCOMPLETE: 2 check(s) or artifact(s) produced nothing\n"
-        f"{_BANG_RULE}\n"
+        f"\n{_INCOMPLETE_RULE}\n"
+        "SCAN INCOMPLETE: 2 check(s) or artifact(s) failed\n"
+        f"{_INCOMPLETE_RULE}\n"
         "run_keys: OSError: bad cell\n"
         f"ghost_task artifact {task}: ParseError: bad\n"
-        "These produced nothing because they failed, so their findings are missing.\n"
+        "These failed in whole or in part, so findings from them may be missing.\n"
         "No findings.\n"
     )
 
 
 def test_csv_always_writes_its_header_row() -> None:
-    """A parser meets the same columns whether or not the scan found anything."""
+    """A scan that found nothing still writes the full header row."""
     out = io.StringIO(newline="")
 
     csv_output.write(_report(inventory=(_READ_SOURCE,)), out)
@@ -321,7 +440,7 @@ def test_csv_quotes_a_formula_trigger_in_findings_and_in_gaps() -> None:
 def test_html_escapes_markup_an_attacker_put_into_a_finding(
     field: str, payload: str, escaped: str
 ) -> None:
-    """Registry data reaches the page as data; the browser never parses it as tags."""
+    """Markup in a finding reaches the page as JSON data with its brackets escaped."""
     report = _report(_finding(**{field: payload}))
 
     html = _html(report)
@@ -332,7 +451,7 @@ def test_html_escapes_markup_an_attacker_put_into_a_finding(
 
 
 def test_html_carries_every_column_with_its_heading() -> None:
-    """The table is built from the column list, so a new field needs no markup."""
+    """The page builds its table from the report columns and their headings."""
     report = _report(_finding())
 
     assert _html_data(report, "FIELDS") == list(COLUMNS)
@@ -340,12 +459,26 @@ def test_html_carries_every_column_with_its_heading() -> None:
 
 
 def test_html_ships_the_per_column_filter_controls() -> None:
-    """Each header gets a filter button and active filters show as chips."""
-    # Asserted on the page text because this machinery only runs in a browser.
+    """The page text carries the filter buttons, the chip bar and the overflow note."""
     html = _html(_report(_finding()))
 
     assert 'filterBtn.className="col-filter-btn"' in html
     assert '<div class="filter-chips" id="filter-chips"></div>' in html
+    assert '" more value(s) not shown - narrow the search above."' in html
+
+
+def test_html_expander_title_fits_gap_rows_and_findings() -> None:
+    """Each row's expander offers to expand the row, a gap row as well as a finding."""
+    html = _html(_report())
+
+    assert 'expander.title="Expand this row"' in html
+
+
+def test_html_row_count_names_the_exclusions_it_counts() -> None:
+    """The number after the row count is named for the exclusions an analyst added."""
+    html = _html(_report(_finding()))
+
+    assert '" ("+excludeTerms.length+" exclusion(s))"' in html
 
 
 def test_html_carries_the_candidates_the_timeline_considered() -> None:
@@ -388,7 +521,7 @@ def test_html_explains_the_change_columns_for_the_scanned_system() -> None:
     )
 
 
-def test_html_help_names_no_artifact_when_the_report_states_none() -> None:
+def test_html_help_falls_back_to_artifact_when_the_report_names_none() -> None:
     """A report that states no artifact has the help text fall back to "artifact"."""
     column_help = _html_data(_report(_finding()), "COLUMN_HELP")
 
@@ -453,8 +586,8 @@ def test_html_holds_only_findings_when_every_source_was_read() -> None:
     assert [row["severity"] for row in rows] == ["MEDIUM"]
 
 
-def test_html_reports_gaps_in_the_table_and_nowhere_else() -> None:
-    """No error text is printed above the table; the rows are the only channel."""
+def test_html_reports_each_gap_once_in_its_table_row() -> None:
+    """Each gap's error text appears once on the page, in its table row."""
     html = _html(
         _report(_finding(), inventory=(_LOST_SOURCE,), failures=(_FAILED_CHECK,))
     )
@@ -464,7 +597,7 @@ def test_html_reports_gaps_in_the_table_and_nowhere_else() -> None:
 
 
 def test_html_counts_gaps_apart_from_findings() -> None:
-    """Total counts findings only, so an error row cannot inflate what was found."""
+    """Total counts the findings and the Errors card counts the gap rows."""
     html = _html(_report(_finding(), _finding(), failures=(_FAILED_CHECK,)))
 
     cards = re.findall(
@@ -478,6 +611,18 @@ def test_html_counts_gaps_apart_from_findings() -> None:
         ("0", "Info"),
         ("1", "Errors"),
     ]
+
+
+def test_html_states_when_the_report_was_written() -> None:
+    """The header states the time the page was written, in UTC."""
+    before = datetime.now(UTC).replace(microsecond=0)
+    html = _html(_report())
+    after = datetime.now(UTC)
+
+    stamp = re.search(r'<div class="timestamp">Generated: (.+) UTC</div>', html)
+    assert stamp is not None
+    written = datetime.strptime(stamp.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+    assert before <= written <= after
 
 
 def test_xlsx_writes_the_findings_under_the_column_headings() -> None:
@@ -528,7 +673,9 @@ def test_xlsx_neutralizes_formula_injection() -> None:
 
 
 @pytest.mark.parametrize(
-    "rejected", ["\x01", chr(0xDCFF)], ids=["control", "surrogate"]
+    "rejected",
+    ["\x01", _SURROGATE_ESCAPED_BYTE, chr(0xFFFE), chr(0xFFFF)],
+    ids=["control", "surrogate", "noncharacter FFFE", "noncharacter FFFF"],
 )
 def test_xlsx_survives_a_character_the_format_rejects(rejected: str) -> None:
     """A character the format rejects is replaced, so the workbook still opens."""
@@ -538,11 +685,11 @@ def test_xlsx_survives_a_character_the_format_rejects(rejected: str) -> None:
 
 
 def test_xlsx_fits_column_widths_to_content_up_to_a_cap() -> None:
-    """Columns are wide enough to read and never so wide that one hides the rest."""
+    """Each column fits its widest text plus padding, up to the width cap."""
     sheet = _workbook(_report(_finding(path="HKLM\\Run", value="x" * 200))).active
 
-    assert sheet.column_dimensions["A"].width == len("HKLM\\Run") + 2
-    assert sheet.column_dimensions["B"].width == 60
+    assert sheet.column_dimensions["A"].width == len("HKLM\\Run") + _COLUMN_PADDING
+    assert sheet.column_dimensions["B"].width == _MAX_COLUMN_WIDTH
 
 
 def test_xlsx_carries_a_failed_check_as_an_error_row_and_on_its_own_sheet() -> None:
@@ -603,7 +750,7 @@ def test_xlsx_lists_every_source_on_a_sources_sheet() -> None:
 def test_only_the_binary_format_requires_a_file(
     format_name: str, expected: bool
 ) -> None:
-    """A workbook is bytes, which a console cannot show; the rest are text."""
+    """The workbook format writes bytes and requires a file; the others write text."""
     assert requires_file(format_name) is expected
 
 
@@ -617,7 +764,7 @@ def test_render_writes_text_formats_to_stdout_without_a_file(
 
 
 def test_render_refuses_to_write_a_workbook_to_stdout() -> None:
-    """A workbook has no console form, so a missing target fails loudly."""
+    """A workbook asked for on stdout raises an error that names its format."""
     with pytest.raises(ValueError, match=r"^The xlsx format requires an output file$"):
         render(_report(_finding()), "xlsx")
 
@@ -633,6 +780,45 @@ def test_render_writes_a_csv_file_with_one_line_ending_per_row(tmp_path: Path) -
     assert b"\r" not in b"".join(lines)
 
 
+def test_render_writes_a_report_file_past_the_win32_path_limit(tmp_path: Path) -> None:
+    """A report path of 260 characters or more is written through its long form."""
+    target = tmp_path / ("d" * 120) / ("e" * 120) / "report.csv"
+    io_path(target.parent).mkdir(parents=True)
+    try:
+        render(_report(_finding()), "csv", target)
+
+        assert io_path(target).is_file()
+    finally:
+        remove_over_length_tree(target, tmp_path)
+
+
+def test_render_writes_csv_to_stdout_with_one_line_ending_per_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stdout that ends lines with CRLF, as on Windows, ends each CSV row once."""
+    windows_stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="\r\n")
+    monkeypatch.setattr(sys, "stdout", windows_stdout)
+
+    render(_report(_finding()), "csv")
+
+    windows_stdout.flush()
+    lines = windows_stdout.buffer.getvalue().split(b"\r\n")
+    assert [line.split(b",")[0] for line in lines] == [b"Path", b"HKLM\\Run", b""]
+    assert b"\r" not in b"".join(lines)
+
+
+def test_render_writes_to_a_stdout_that_offers_no_reconfigure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stdout lacking reconfigure, such as a StringIO, receives the report as is."""
+    plain_stdout = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", plain_stdout)
+
+    render(_report(), "console")
+
+    assert plain_stdout.getvalue() == "No findings.\n"
+
+
 def test_render_writes_an_html_file(tmp_path: Path) -> None:
     """The page a browser opens is the one the writer produced, whole."""
     target = tmp_path / "report.html"
@@ -641,7 +827,7 @@ def test_render_writes_an_html_file(tmp_path: Path) -> None:
 
     page = target.read_text(encoding="utf-8")
     assert page.startswith("<!DOCTYPE html>")
-    assert [row["value"] for row in _payload(page, "DATA")] == ["malware.exe"]
+    assert [row["value"] for row in _payload(page, "ROWS")] == ["malware.exe"]
 
 
 def test_render_writes_a_text_file_as_utf8_whatever_the_host_codepage(
@@ -667,12 +853,10 @@ def test_render_writes_a_workbook_file(tmp_path: Path) -> None:
     )
 
 
-def test_render_to_a_console_escapes_what_its_codepage_cannot_encode(
+def test_render_to_a_console_escapes_what_its_codepage_lacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A name outside the console codepage is escaped and the report completes."""
-    # An attacker names the payload, so an unencodable artifact is reachable on
-    # purpose: unescaped it would take every later finding down with it.
     legacy_console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="")
     monkeypatch.setattr(sys, "stdout", legacy_console)
 
@@ -684,11 +868,12 @@ def test_render_to_a_console_escapes_what_its_codepage_cannot_encode(
     assert written.endswith("Total: 1 finding(s)\n")
 
 
-def test_render_to_a_file_escapes_a_name_utf8_cannot_encode(tmp_path: Path) -> None:
+def test_render_to_a_file_escapes_a_name_outside_utf8(tmp_path: Path) -> None:
     """A lone surrogate in a file name is escaped and later findings are written."""
     target = tmp_path / "report.txt"
     report = _report(
-        _finding(path="evil" + chr(0xDCFF) + ".exe"), _finding(path="the one after")
+        _finding(path=f"evil{_SURROGATE_ESCAPED_BYTE}.exe"),
+        _finding(path="the one after"),
     )
 
     render(report, "console", target)

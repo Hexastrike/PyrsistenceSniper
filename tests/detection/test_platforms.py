@@ -40,19 +40,18 @@ def test_platform_is_detected_from_the_layout_of_the_target(
 def test_named_platform_overrides_detection(
     tmp_path: Path, tree: dict[str, str], forced: str
 ) -> None:
-    """The analyst can name the system when the layout does not say, or says wrong."""
+    """The system the analyst names is used whatever the target's layout says."""
     assert detect_platform(make_tree(tmp_path, tree), forced).name == forced
 
 
-def test_unrecognised_target_is_refused_not_guessed(tmp_path: Path) -> None:
-    """Scanning with the wrong checks would report silence as a clean host."""
+def test_target_matching_no_layout_is_refused(tmp_path: Path) -> None:
+    """A target in no known layout is refused, and the message points to --os."""
     with pytest.raises(UnknownPlatformError) as refusal:
         detect_platform(tmp_path)
 
     assert str(refusal.value) == (
-        f"Cannot tell which operating system '{tmp_path}' holds. Pass the "
-        "directory that contains the filesystem root, or name the system with "
-        "--os (windows, linux)."
+        f"Unknown operating system layout in '{tmp_path}'. Pass an image root "
+        "directory, or name the system with --os (windows, linux)."
     )
 
 
@@ -67,7 +66,7 @@ def test_unsupported_platform_name_is_refused(tmp_path: Path) -> None:
 
 
 def test_every_check_runs_on_a_supported_platform_and_each_has_checks() -> None:
-    """A check naming no platform would never be selected for any image."""
+    """The platforms the checks name are exactly the platforms the scanner supports."""
     discover_plugins()
 
     assert {plugin.platform for plugin in PLUGIN_REGISTRY.values()} == {

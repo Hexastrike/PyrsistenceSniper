@@ -1,36 +1,29 @@
-"""Account database parsing shared by the POSIX platforms."""
+"""The account record and user ID test shared by the POSIX platforms."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-_FIELDS = 7
+_SUPERUSER_ID = 0
+_UNKNOWN_USER_ID = -1
+_UINT32_MAX = 2**32 - 1
+_MAX_USER_ID_DIGITS = len(str(_UINT32_MAX))
 
 
 @dataclass(frozen=True, slots=True)
 class Account:
-    """One user of the scanned host and where its files live."""
+    """A user of the scanned host: name, user ID or -1 if unknown, home directory."""
 
     name: str
-    # The numeric user ID, or -1 for a home directory no account entry lists
-    uid: int = -1
+    uid: int = _UNKNOWN_USER_ID
     home: str = ""
 
     @property
     def is_superuser(self) -> bool:
         """Report whether the account holds user ID 0."""
-        return self.uid == 0
+        return self.uid == _SUPERUSER_ID
 
 
-def parse_passwd(text: str) -> list[Account]:
-    """Read the accounts an /etc/passwd lists, skipping comments and broken lines."""
-    accounts: list[Account] = []
-    for line in text.splitlines():
-        fields = line.split(":")
-        if len(fields) != _FIELDS or not fields[0] or line.startswith("#"):
-            continue
-        name, _password, uid, _gid, _comment, home, _shell = fields
-        accounts.append(
-            Account(name=name, uid=int(uid) if uid.isdigit() else -1, home=home)
-        )
-    return accounts
+def is_user_id(text: str) -> bool:
+    """Report whether text is a run of ASCII digits short enough for a user ID."""
+    return text.isascii() and text.isdigit() and len(text) <= _MAX_USER_ID_DIGITS

@@ -1,15 +1,19 @@
-"""Detections for the Terminal Services and RDP autostart registrations."""
+"""Terminal Services autostarts: session programs, shadow Run keys and RDP DLLs."""
 
 from __future__ import annotations
 
 from pyrsistencesniper.core.models import CheckDefinition
 from pyrsistencesniper.plugins import register_plugin
 from pyrsistencesniper.plugins.windows.base import WindowsPlugin
+from pyrsistencesniper.plugins.windows.T1547.winlogon import ProgramListPlugin
 from pyrsistencesniper.windows.engine import HiveScope, RegistryTarget
 
+_INSTALL_SHADOW_KEY = (
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Terminal Server\Install"
+    r"\Software\Microsoft\Windows\CurrentVersion"
+)
 
-# The public id names the InitialProgram policy alone; the check also owns the
-# Terminal Server Install copy of the Run, RunOnce and RunOnceEx keys.
+
 @register_plugin
 class TsInitialProgram(WindowsPlugin):
     """Reports the InitialProgram policy and the Terminal Server Install Run keys."""
@@ -30,30 +34,15 @@ class TsInitialProgram(WindowsPlugin):
                 scope=HiveScope.HKLM,
             ),
             RegistryTarget(
-                path=(
-                    r"SOFTWARE\Microsoft\Windows NT"
-                    r"\CurrentVersion\Terminal Server\Install"
-                    r"\Software\Microsoft\Windows"
-                    r"\CurrentVersion\Run"
-                ),
+                path=rf"{_INSTALL_SHADOW_KEY}\Run",
                 scope=HiveScope.HKLM,
             ),
             RegistryTarget(
-                path=(
-                    r"SOFTWARE\Microsoft\Windows NT"
-                    r"\CurrentVersion\Terminal Server\Install"
-                    r"\Software\Microsoft\Windows"
-                    r"\CurrentVersion\Runonce"
-                ),
+                path=rf"{_INSTALL_SHADOW_KEY}\Runonce",
                 scope=HiveScope.HKLM,
             ),
             RegistryTarget(
-                path=(
-                    r"SOFTWARE\Microsoft\Windows NT"
-                    r"\CurrentVersion\Terminal Server\Install"
-                    r"\Software\Microsoft\Windows"
-                    r"\CurrentVersion\RunOnceEx"
-                ),
+                path=rf"{_INSTALL_SHADOW_KEY}\RunOnceEx",
                 scope=HiveScope.HKLM,
                 sections=True,
             ),
@@ -62,16 +51,16 @@ class TsInitialProgram(WindowsPlugin):
 
 
 @register_plugin
-class RdpWdsStartupPrograms(WindowsPlugin):
-    """Reports the programs the rdpwd StartupPrograms value starts in RDP sessions."""
+class RdpWdsStartupPrograms(ProgramListPlugin):
+    """Reports each program the rdpwd StartupPrograms value starts in RDP sessions."""
 
     definition = CheckDefinition(
         id="rdp_wds_startup",
         technique="RDP WDS Startup Programs",
         mitre_id="T1547.001",
         description=(
-            "The WDS StartupPrograms value lists programs started in every RDP "
-            "session. The default is 'rdpclip'."
+            "The WDS StartupPrograms value is a comma-delimited list of programs "
+            "started in every RDP session. The default is 'rdpclip' alone."
         ),
         targets=(
             RegistryTarget(
@@ -85,7 +74,7 @@ class RdpWdsStartupPrograms(WindowsPlugin):
 
 @register_plugin
 class RdpClxDll(WindowsPlugin):
-    """Reports the DLL the ClxDllPath value loads when an RDP connection starts."""
+    """Reports the DLL the ClxDllPath value of DefaultUserConfiguration names."""
 
     definition = CheckDefinition(
         id="rdp_clx_dll",
@@ -99,8 +88,7 @@ class RdpClxDll(WindowsPlugin):
         targets=(
             RegistryTarget(
                 path=(
-                    r"SYSTEM\{controlset}\Control"
-                    r"\Terminal Server"
+                    r"SYSTEM\{controlset}\Control\Terminal Server"
                     r"\DefaultUserConfiguration"
                 ),
                 values="ClxDllPath",
@@ -110,11 +98,9 @@ class RdpClxDll(WindowsPlugin):
     )
 
 
-# An add-in subkey names its DLL in the Name value. Its other values, such as
-# View Enabled, are settings of the add-in and load nothing.
 @register_plugin
 class RdpVirtualChannel(WindowsPlugin):
-    """Reports the DLL each RDP client virtual channel add-in names."""
+    """Reports the DLL each RDP virtual channel add-in names in its Name value."""
 
     definition = CheckDefinition(
         id="rdp_virtual_channel",

@@ -1,7 +1,9 @@
-"""Image File Execution Options and Silent Process Exit values that run a program."""
+"""IFEO and Silent Process Exit values that start a program or load a DLL."""
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterator
 from typing import ClassVar
 
 from pyrsistencesniper.core.models import AccessLevel, CheckDefinition, Finding
@@ -11,62 +13,51 @@ from pyrsistencesniper.windows.registry import RegistryNode, registry_value_to_s
 
 _IFEO_KEY = r"Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
 _SILENT_PROCESS_EXIT_KEY = r"Microsoft\Windows NT\CurrentVersion\SilentProcessExit"
-
-# The Wow6432Node IFEO key is a volatile symbolic link onto the native key, so a
-# collected hive normally carries no separate 32-bit store and this second path
-# matches nothing. It stays: it costs one lookup, and an image that did capture
-# the key would otherwise go unread. SilentProcessExit below has a real 32-bit
-# store.
-_IFEO_PATHS: tuple[str, ...] = (_IFEO_KEY, rf"Wow6432Node\{_IFEO_KEY}")
-_SILENT_PROCESS_EXIT_PATHS: tuple[str, ...] = (
-    _SILENT_PROCESS_EXIT_KEY,
-    rf"Wow6432Node\{_SILENT_PROCESS_EXIT_KEY}",
-)
+_IFEO_KEYS: tuple[str, ...] = (_IFEO_KEY, rf"Wow6432Node\{_IFEO_KEY}")
+_VERIFIER_DLL_SEPARATORS_RE = re.compile("[ \t]+")
 
 
 def _values_below(
-    tree: RegistryNode, value_name: str, relative_path: str = ""
-) -> list[tuple[str, str]]:
-    """Return (key path relative to the tree, value) for a value at any depth."""
-    results: list[tuple[str, str]] = []
-    for subkey_name, node in tree.children():
-        subkey_path = (
-            f"{relative_path}\\{subkey_name}" if relative_path else subkey_name
-        )
-        value = registry_value_to_str(node.get(value_name))
-        if value is not None:
-            results.append((subkey_path, value))
-        results.extend(_values_below(node, value_name, subkey_path))
-    return results
+    key: RegistryNode, report_path: str, value_name: str
+) -> Iterator[tuple[str, object]]:
+    """Yield the path and data of a named value in every subkey below a key."""
+    for subkey_name, subkey in key.children():
+        subkey_path = rf"{report_path}\{subkey_name}"
+        raw_value = subkey.get(value_name)
+        if raw_value is not None:
+            yield rf"{subkey_path}\{value_name}", raw_value
+        yield from _values_below(subkey, subkey_path, value_name)
 
 
 class _IfeoValue(WindowsPlugin):
-    """Base for checks reporting one value wherever it sits below a set of keys."""
+    """Base for checks reporting a named value wherever it sits below a set of keys."""
 
     key_paths: ClassVar[tuple[str, ...]]
     value_name: ClassVar[str]
 
     def run(self) -> list[Finding]:
-        """Report the value at any depth below the keys, in every registry view."""
+        """Report the value in every subkey below each key, at any depth."""
         findings: list[Finding] = []
         for key_path in self.key_paths:
-            tree = self.context.machine_key("SOFTWARE", key_path)
-            if tree is None:
+            key = self.context.machine_key("SOFTWARE", key_path)
+            if key is None:
                 continue
-            findings.extend(
-                self.make_finding(
-                    path=f"HKLM\\SOFTWARE\\{key_path}\\{subkey_path}\\{self.value_name}",
-                    value=value,
-                    access=AccessLevel.SYSTEM,
-                )
-                for subkey_path, value in _values_below(tree, self.value_name)
-            )
+            report_path = rf"HKLM\SOFTWARE\{key_path}"
+            for path, raw_value in _values_below(key, report_path, self.value_name):
+                findings.extend(self._value_findings(path, raw_value))
         return findings
+
+    def _value_findings(self, path: str, raw_value: object) -> list[Finding]:
+        """Report the value's text as one row, a blank value as none."""
+        text = registry_value_to_str(raw_value)
+        if text is None:
+            return []
+        return [self.make_finding(path=path, value=text, access=AccessLevel.SYSTEM)]
 
 
 @register_plugin
 class IfeoDebugger(_IfeoValue):
-    """Reports every Debugger value below Image File Execution Options."""
+    """Reports every Debugger value below the IFEO key, in both views."""
 
     definition = CheckDefinition(
         id="ifeo_debugger",
@@ -79,32 +70,33 @@ class IfeoDebugger(_IfeoValue):
         ),
     )
 
-    key_paths = _IFEO_PATHS
+    key_paths = _IFEO_KEYS
     value_name = "Debugger"
 
 
 @register_plugin
 class IfeoSilentProcessExit(_IfeoValue):
-    """Reports every MonitorProcess value below SilentProcessExit."""
+    """Reports every MonitorProcess value below SilentProcessExit, in both views."""
 
     definition = CheckDefinition(
         id="ifeo_silent_process_exit",
         technique="Silent Process Exit Monitor",
         mitre_id="T1546.012",
         description=(
-            "A SilentProcessExit MonitorProcess value names a program started when the "
-            "monitored process exits. A 32-bit process is configured through the "
-            "Wow6432Node view."
+            "A SilentProcessExit MonitorProcess value names a program Windows starts "
+            "when the monitored process exits. It runs when the key's ReportingMode "
+            "has bit 0x1 and the image's IFEO GlobalFlag has 0x200. A 32-bit process "
+            "is configured through the Wow6432Node view."
         ),
     )
 
-    key_paths = _SILENT_PROCESS_EXIT_PATHS
+    key_paths = (_SILENT_PROCESS_EXIT_KEY, rf"Wow6432Node\{_SILENT_PROCESS_EXIT_KEY}")
     value_name = "MonitorProcess"
 
 
 @register_plugin
 class IfeoVerifierDlls(_IfeoValue):
-    """Reports every VerifierDlls value below Image File Execution Options."""
+    """Reports every DLL that VerifierDlls lists below the IFEO key, in both views."""
 
     definition = CheckDefinition(
         id="ifeo_delegated_ntdll",
@@ -117,5 +109,15 @@ class IfeoVerifierDlls(_IfeoValue):
         ),
     )
 
-    key_paths = _IFEO_PATHS
+    key_paths = _IFEO_KEYS
     value_name = "VerifierDlls"
+
+    def _value_findings(self, path: str, raw_value: object) -> list[Finding]:
+        """Report each DLL a string lists, split at spaces and tabs as ntdll does."""
+        if not isinstance(raw_value, str):
+            return super()._value_findings(path, raw_value)
+        return [
+            self.make_finding(path=path, value=dll, access=AccessLevel.SYSTEM)
+            for dll in _VERIFIER_DLL_SEPARATORS_RE.split(raw_value.strip())
+            if dll
+        ]

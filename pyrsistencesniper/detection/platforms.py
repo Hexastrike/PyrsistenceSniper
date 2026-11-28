@@ -9,25 +9,31 @@ from pyrsistencesniper.linux.context import LINUX
 from pyrsistencesniper.windows.context import WINDOWS
 
 PLATFORMS: tuple[Platform, ...] = (WINDOWS, LINUX)
+_SUPPORTED_NAMES = ", ".join(platform.name for platform in PLATFORMS)
 
 
 class UnknownPlatformError(ValueError):
-    """Raised when a scan target matches no supported operating system."""
+    """Raised for a scan target or system name that matches no supported platform."""
+
+
+def _platform_named(name: str) -> Platform:
+    """Return the platform with the given name, refusing a name no platform has."""
+    for platform in PLATFORMS:
+        if platform.name == name:
+            return platform
+    raise UnknownPlatformError(
+        f"Unsupported operating system: {name} (supported: {_SUPPORTED_NAMES})"
+    )
 
 
 def detect_platform(path: Path, forced: str = "") -> Platform:
-    """Return the platform whose evidence a scan target holds."""
-    for platform in PLATFORMS:
-        if platform.name == forced or (not forced and platform.detects(path)):
-            return platform
-    names = ", ".join(platform.name for platform in PLATFORMS)
+    """Return the forced platform, or else the one whose layout the target holds."""
     if forced:
-        raise UnknownPlatformError(
-            f"Unsupported operating system: {forced} (supported: {names})"
-        )
-    # Guessing here would scan the target with the wrong checks and report the
-    # silence as a clean result.
+        return _platform_named(forced)
+    for platform in PLATFORMS:
+        if platform.detects(path):
+            return platform
     raise UnknownPlatformError(
-        f"Cannot tell which operating system '{path}' holds. Pass the directory "
-        f"that contains the filesystem root, or name the system with --os ({names})."
+        f"Unknown operating system layout in '{path}'. Pass an image root "
+        f"directory, or name the system with --os ({_SUPPORTED_NAMES})."
     )

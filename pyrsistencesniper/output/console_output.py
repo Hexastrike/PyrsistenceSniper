@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from typing import IO
+from typing import IO, Any
 
+from pyrsistencesniper.core.log import escape_controls
 from pyrsistencesniper.core.models import ChangeEvidence, Finding, ScanReport
-from pyrsistencesniper.output.rows import COLUMNS, finding_row, flags
+from pyrsistencesniper.output.rows import COLUMNS, finding_row
 
-_RULE = "!" * 60
-_GROUP_RULE = "=" * 60
+_RULE_WIDTH = 60
 
-# Shown for every finding, in this order; the optional ones only when set.
-_FIELDS = (
+_FINDING_FIELDS = (
     "hostname",
     "path",
     "value",
@@ -22,8 +21,7 @@ _FIELDS = (
     "sha256",
     "signer",
 )
-_OPTIONAL_FIELDS = frozenset({"hostname", "sha256", "signer"})
-_UNDATED = frozenset({"", ChangeEvidence.NOT_RUN.value})
+_FIELDS_SHOWN_WHEN_SET = frozenset({"hostname", "sha256", "signer"})
 
 
 def write(report: ScanReport, out: IO[str]) -> None:
@@ -34,14 +32,14 @@ def write(report: ScanReport, out: IO[str]) -> None:
         out.write("No findings.\n")
         return
 
-    grouped: dict[str, list[Finding]] = {}
+    by_technique: dict[tuple[str, str], list[Finding]] = {}
     for finding in report.findings:
-        grouped.setdefault(f"[{finding.mitre_id}] {finding.technique}", []).append(
-            finding
-        )
-    for technique, findings in sorted(grouped.items()):
-        out.write(f"\n{_GROUP_RULE}\n{technique} ({len(findings)} finding(s))\n")
-        out.write(f"{_GROUP_RULE}\n")
+        key = (finding.mitre_id, finding.technique)
+        by_technique.setdefault(key, []).append(finding)
+    for (mitre_id, technique), findings in sorted(by_technique.items()):
+        heading = f"[{mitre_id}] {technique} ({len(findings)} finding(s))"
+        rule = "=" * _RULE_WIDTH
+        out.write(f"\n{rule}\n{heading}\n{rule}\n")
         for finding in findings:
             _write_finding(finding, out)
     out.write(f"Total: {len(report.findings)} finding(s)\n")
@@ -50,40 +48,62 @@ def write(report: ScanReport, out: IO[str]) -> None:
 def _write_finding(finding: Finding, out: IO[str]) -> None:
     """Write one finding as labelled lines followed by a blank line."""
     row = finding_row(finding)
-    for name in _FIELDS:
-        if row[name] or name not in _OPTIONAL_FIELDS:
-            out.write(f"{COLUMNS[name]}: {row[name]}\n")
+    for name in _FINDING_FIELDS:
+        if row[name] or name not in _FIELDS_SHOWN_WHEN_SET:
+            _write_line(_field_line(row, name), out)
     if row["last_change"]:
-        out.write(
-            f"{COLUMNS['last_change']}: {row['last_change']} ({row['change_source']})\n"
-        )
-    elif row["change_evidence"] not in _UNDATED:
-        out.write(f"{COLUMNS['change_evidence']}: {row['change_evidence']}\n")
-    flag_names = flags(finding)
+        _write_line(f"{_field_line(row, 'last_change')} ({row['change_source']})", out)
+    elif row["change_evidence"] != ChangeEvidence.NOT_RUN.value:
+        _write_line(_field_line(row, "change_evidence"), out)
+    flag_names = _flags(finding)
     if flag_names:
-        out.write(f"Flags: {flag_names}\n")
+        _write_line(f"Flags: {flag_names}", out)
     if row["references"]:
-        out.write(f"{COLUMNS['references']}: {row['references']}\n")
+        _write_line(_field_line(row, "references"), out)
     out.write("\n")
 
 
-def _write_incomplete_banner(out: IO[str], headline: str) -> None:
-    """Write the ruled SCAN INCOMPLETE banner that precedes the findings."""
-    out.write(f"\n{_RULE}\n{headline}\n{_RULE}\n")
+def _field_line(row: dict[str, Any], name: str) -> str:
+    """Return a field's line: its column heading, a colon and its cell."""
+    return f"{COLUMNS[name]}: {row[name]}"
+
+
+def _flags(finding: Finding) -> str:
+    """Name the flags that resolution set on a finding, comma separated."""
+    names = [
+        name
+        for name, is_set in (
+            ("LOLBin", finding.is_lolbin),
+            ("Builtin", finding.is_builtin),
+            ("OS_DIR", finding.is_in_os_directory),
+            ("NOT_FOUND", finding.exists is False),
+        )
+        if is_set
+    ]
+    return ", ".join(names)
+
+
+def _write_line(text: str, out: IO[str]) -> None:
+    """Write text as one line, every control character except tab escaped."""
+    out.write(f"{escape_controls(text)}\n")
+
+
+def _write_incomplete_banner(reason: str, out: IO[str]) -> None:
+    """Write the ruled SCAN INCOMPLETE banner and its reason ahead of the findings."""
+    rule = "!" * _RULE_WIDTH
+    out.write(f"\n{rule}\nSCAN INCOMPLETE: {reason}\n{rule}\n")
 
 
 def _write_lost_sources(report: ScanReport, out: IO[str]) -> None:
-    """Warn before the findings about sources that were never read."""
+    """Name each source whose loss cost the scan checks, ahead of the findings."""
     lost = report.lost_sources
     if not lost:
         return
-    _write_incomplete_banner(
-        out, f"SCAN INCOMPLETE: {len(lost)} source(s) were not read"
-    )
+    _write_incomplete_banner(f"{len(lost)} source(s) could not be read", out)
     for record in lost:
-        out.write(f"{record.label}: {record.status.value}\n")
+        _write_line(f"{record.label}: {record.status.value}", out)
         if record.error:
-            out.write(f"  {record.error}\n")
+            _write_line(f"  {record.error}", out)
     out.write(
         "Checks reading these sources produced nothing, "
         "so their findings are missing.\n"
@@ -91,16 +111,14 @@ def _write_lost_sources(report: ScanReport, out: IO[str]) -> None:
 
 
 def _write_failures(report: ScanReport, out: IO[str]) -> None:
-    """Name every check and artifact that produced nothing because it failed."""
+    """Name every check and artifact that failed in whole or in part."""
     if not report.failures:
         return
     _write_incomplete_banner(
-        out,
-        f"SCAN INCOMPLETE: {len(report.failures)} check(s) or artifact(s) "
-        "produced nothing",
+        f"{len(report.failures)} check(s) or artifact(s) failed", out
     )
     for failure in report.failures:
-        out.write(f"{failure.label}: {failure.error}\n")
+        _write_line(f"{failure.label}: {failure.error}", out)
     out.write(
-        "These produced nothing because they failed, so their findings are missing.\n"
+        "These failed in whole or in part, so findings from them may be missing.\n"
     )

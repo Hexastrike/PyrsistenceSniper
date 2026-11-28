@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
-import logging
 import re
 from dataclasses import dataclass
 
 from pyrsistencesniper.core.models import Finding
 from pyrsistencesniper.windows.filesystem import WindowsImage
 from pyrsistencesniper.windows.paths import (
-    expand_env_vars,
+    ascii_upper,
+    expand_command_line,
     image_relative_path,
     is_builtin,
     is_in_os_directory,
@@ -18,32 +18,27 @@ from pyrsistencesniper.windows.paths import (
     lolbin_names,
     names_environment_variable,
     parse_command,
+    path_drive,
 )
 from pyrsistencesniper.windows.signer import Signature, SignerExtractor
 
-logger = logging.getLogger(__name__)
-
-_LOLBIN = "Target is a living off the land binary abused to proxy execution"
-_MISSING_TARGET = "Referenced binary was not found at the resolved path"
-_UNSIGNED = "Binary carries no usable signature; compare its hash against known good"
-_BAD_SIGNATURE = (
-    "Binary carries a signature that does not verify against its content; "
-    "it was altered after signing or the signature was copied onto it"
-)
-_OUTSIDE_OS = "Binary runs from outside the OS directories"
-
-_PATH_LIKE_RE = re.compile(r"[\\/]|\.[A-Za-z0-9]{1,4}$")
+_PATH_LIKE_RE = re.compile(r"[\\/]|\.[A-Za-z0-9]{1,4}[. ]*$")
 _PROFILE_OWNER_RE = re.compile(r"^(?:HKU|Users)\\([^\\]+)\\", re.IGNORECASE)
 
 
-def _is_path_like(value: str) -> bool:
-    """Report whether a value can meaningfully be looked for on disk."""
-    # Registry values are often CLSIDs, package names or flags, and a path that
-    # still names a variable points nowhere. Recording a miss for one would
-    # claim a binary was searched for and absent, which the scan never established.
-    if not value or names_environment_variable(value):
+def _is_path_like(path: str) -> bool:
+    """Report whether an expanded target, read past any drive, looks like a file."""
+    if not path or names_environment_variable(path):
         return False
-    return bool(_PATH_LIKE_RE.search(value))
+    drive = path_drive(path)
+    past_drive = path.partition(drive)[2].lstrip("\\") if drive else path
+    return bool(_PATH_LIKE_RE.search(past_drive))
+
+
+def _is_bare_file_name(target: str) -> bool:
+    """Report whether a target names a file with an extension and no folder."""
+    name = target[2:] if target[1:2] == ":" else target
+    return "." in name and not any(separator in name for separator in "\\/")
 
 
 def _owner(finding_path: str) -> str:
@@ -54,93 +49,84 @@ def _owner(finding_path: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _FileFacts:
-    """What the image says about one target, gathered once per path."""
+    """What the image and the name of a path tell about the file there."""
 
     exists: bool | None
     sha256: str
-    signer: str
-    signature_invalid: bool
+    signature: Signature
     is_lolbin: bool | None
     is_builtin: bool
     is_in_os_directory: bool
 
 
-def _triage_notes(facts: _FileFacts, is_lolbin_entry: bool | None) -> str:
+def _triage_notes(facts: _FileFacts, runs_lolbin: bool | None) -> str:
     """State the resolution facts a defender would otherwise derive by hand."""
     notes: list[str] = []
-    if is_lolbin_entry:
-        notes.append(_LOLBIN)
+    if runs_lolbin:
+        notes.append(
+            "Runs through a living off the land binary abused to proxy execution"
+        )
     if facts.exists is False:
-        notes.append(_MISSING_TARGET)
-    elif facts.exists is True:
-        if facts.signature_invalid:
-            notes.append(_BAD_SIGNATURE)
-        elif not facts.signer:
-            notes.append(_UNSIGNED)
+        notes.append("Referenced binary was not found at the resolved path")
+    elif facts.exists:
+        if facts.signature.invalid:
+            notes.append(
+                "Binary carries a signature that does not verify against its content; "
+                "it was altered after signing or the signature was copied onto it"
+            )
+        elif not facts.signature.signer:
+            notes.append(
+                "Binary carries no usable signature; "
+                "compare its hash against known good"
+            )
         if not facts.is_in_os_directory:
-            notes.append(_OUTSIDE_OS)
+            notes.append("Binary runs from outside System32 and SysWOW64")
     return "; ".join(notes)
 
 
 class WindowsResolver:
-    """Post-detection enrichment of findings."""
+    """Fill findings from the files of a Windows image and name who signed a file."""
 
     def __init__(self, filesystem: WindowsImage, has_files: bool = True) -> None:
-        self._fs = filesystem
+        self._filesystem = filesystem
         self._has_files = has_files
         self._lolbins = lolbin_names()
-        self._facts_by_path: dict[str, _FileFacts] = {}
-        self._presence: dict[str, bool | None] = {}
         self._signer = SignerExtractor(filesystem)
+        self._exists_by_path: dict[str, bool | None] = {}
+        self._facts_by_path: dict[str, _FileFacts] = {}
 
-    # One image is read once: findings repeat their targets, and each probe of
-    # a mounted image is a filesystem round trip. A hive scanned on its own has
-    # no files beside it, and a miss there would claim a search that never ran.
     def _exists(self, path: str) -> bool | None:
-        """Report whether the image holds a file at this path, asking it once."""
+        """Report whether the image holds a file at a path, None when unknown."""
         if not self._has_files:
             return None
-        key = path.lower()
-        if key not in self._presence:
-            self._presence[key] = self._fs.exists(path)
-        return self._presence[key]
+        key = ascii_upper(path)
+        if key not in self._exists_by_path:
+            self._exists_by_path[key] = self._filesystem.exists(path)
+        return self._exists_by_path[key]
 
-    # The catalog index is built once per scan, so a check that needs a
-    # signature asks here.
     def signature(self, windows_path: str) -> Signature:
-        """Return who verifiably signed a file of the image."""
+        """Return who signed an image file, by its verified signature or a catalog."""
         return self._signer.extract(windows_path)
 
-    def _select_target(self, finding: Finding, exe_path: str) -> str:
-        """Pick the image path to inspect."""
-        # Resolution describes the executable the value names. A plugin that
-        # flags the artifact file itself says so via resolve_target. The named
-        # executable is inspected even when absent, so a missing binary reports
-        # NOT_FOUND.
-        if finding.resolve_target:
-            return image_relative_path(finding.resolve_target)
-
-        candidates = [exe_path]
-        if "\\" not in exe_path and "." in exe_path:
-            candidates.append(f"Windows\\System32\\{exe_path}")
-            candidates.append(f"Windows\\{exe_path}")
-
-        for candidate in candidates:
-            if candidate and self._exists(candidate):
-                return candidate
-        return exe_path
+    def _target_path(self, target: str) -> str:
+        """Return a target's path, a bare name sought in System32, System, Windows."""
+        path = image_relative_path(target)
+        if _is_bare_file_name(target):
+            for directory in (r"Windows\System32", r"Windows\System", "Windows"):
+                candidate = f"{directory}\\{path}"
+                if self._exists(candidate):
+                    return candidate
+        return path
 
     def _facts(self, path: str) -> _FileFacts:
-        """Inspect a target once and remember what the image said about it."""
-        key = path.lower()
+        """Inspect the file at an image path once and remember what the image said."""
+        key = ascii_upper(path)
         if key not in self._facts_by_path:
             exists = self._exists(path) if _is_path_like(path) else None
-            signature = self.signature(path) if exists else None
             self._facts_by_path[key] = _FileFacts(
                 exists=exists,
-                sha256=self._fs.sha256(path) if exists else "",
-                signer=signature.signer if signature else "",
-                signature_invalid=bool(signature and signature.invalid),
+                sha256=self._filesystem.sha256(path) if exists else "",
+                signature=self.signature(path) if exists else Signature(),
                 is_lolbin=is_lolbin(path, self._lolbins),
                 is_builtin=is_builtin(path),
                 is_in_os_directory=is_in_os_directory(path),
@@ -149,16 +135,12 @@ class WindowsResolver:
 
     def resolve(self, finding: Finding) -> Finding:
         """Return the finding with its resolution fields filled from the image."""
-        # The value is the command line unless the check named another, and a
-        # per-user variable in it is expanded for the user the entry belongs to.
-        command_line = finding.value if finding.command is None else finding.command
+        command_line = expand_command_line(finding.command_line, _owner(finding.path))
         command = parse_command(command_line)
-        exe_path = image_relative_path(
-            expand_env_vars(command.target or command_line, _owner(finding.path))
+        path = self._target_path(
+            finding.resolve_target or command.target or command_line
         )
-        facts = self._facts(self._select_target(finding, exe_path))
-        # A payload run through a LOLBin is the technique; classifying only
-        # the payload would make adding an argument hide the launcher.
+        facts = self._facts(path)
         runs_lolbin = facts.is_lolbin
         if runs_lolbin is False and command.launcher:
             runs_lolbin = is_lolbin(command.launcher, self._lolbins)
@@ -166,7 +148,7 @@ class WindowsResolver:
             finding,
             exists=facts.exists,
             sha256=facts.sha256,
-            signer=facts.signer,
+            signer=facts.signature.signer,
             is_builtin=facts.is_builtin,
             is_in_os_directory=facts.is_in_os_directory,
             launcher=command.launcher,

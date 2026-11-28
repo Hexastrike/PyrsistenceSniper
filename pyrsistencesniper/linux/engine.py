@@ -8,16 +8,15 @@ from typing import NamedTuple
 
 from pyrsistencesniper.core.models import AccessLevel
 from pyrsistencesniper.linux.context import LinuxContext
+from pyrsistencesniper.posix.filesystem import PosixImage
 from pyrsistencesniper.posix.passwd import Account
 
 
 @dataclass(frozen=True, slots=True)
 class FileTarget:
-    """Files that run as they are: every file found is one finding."""
+    """Image paths a check reads, files or folders, per_user ones under every home."""
 
-    # Files, or directories whose files each count, read one level deep
     paths: tuple[str, ...]
-    # Read the paths below each account's home directory
     per_user: bool = False
 
 
@@ -30,7 +29,7 @@ class FileHit(NamedTuple):
 
 
 def access_for(account: Account | None) -> AccessLevel:
-    """Return the privilege an entry runs with: root's own, or one user's."""
+    """Return ROOT for a system path or the superuser's home, USER for other homes."""
     if account is None or account.is_superuser:
         return AccessLevel.ROOT
     return AccessLevel.USER
@@ -43,8 +42,9 @@ def read_targets(
     filesystem = context.filesystem
     for target in targets:
         for path, account in _target_paths(target, context):
-            for entry in _files_at(context, path):
-                yield FileHit(entry, filesystem.resolve(entry), access_for(account))
+            access = access_for(account)
+            for entry in _files_at(filesystem, path):
+                yield FileHit(entry, filesystem.resolve(entry), access)
 
 
 def _target_paths(
@@ -61,13 +61,9 @@ def _target_paths(
             yield f"{home}/{path}", account
 
 
-def _files_at(context: LinuxContext, path: str) -> list[str]:
-    """Return a file path itself, or the files directly inside a directory."""
-    filesystem = context.filesystem
+def _files_at(filesystem: PosixImage, path: str) -> list[str]:
+    """Return a file path itself, or a directory's entries other than subdirectories."""
     if filesystem.is_dir(path):
-        return [
-            f"{path}/{name}"
-            for name in filesystem.list_names(path)
-            if not filesystem.is_dir(f"{path}/{name}")
-        ]
+        entries = (f"{path}/{name}" for name in filesystem.list_names(path))
+        return [entry for entry in entries if not filesystem.is_dir(entry)]
     return [path] if filesystem.is_file(path) else []

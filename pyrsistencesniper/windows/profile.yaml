@@ -1,11 +1,10 @@
-# Built-in allow/block rules for known-good Windows defaults.
-# A file passed with --profile replaces these rules; it does not extend them.
+# Known-good Windows defaults: the detection profile a scan loads without --profile.
 
 allow: []
 block: []
 
 checks:
-  # T1053 - Scheduled Tasks
+  # T1053 - Scheduled Task/Job
   ghost_task:
     allow:
       - reason: 'Default Windows task'
@@ -23,7 +22,7 @@ checks:
         value_matches: 'sc\.exe\s+(start|config)\s+\w+'
         signer: 'Microsoft'
       - reason: 'Built-in Windows task with absolute system path'
-        value_matches: '(?i)^C:\\Windows\\'
+        value_matches: '^C:\\Windows\\'
         signer: 'Microsoft'
       - reason: 'Built-in Microsoft task under Windows task folder'
         path_matches: '\\Microsoft\\Windows\\'
@@ -34,9 +33,6 @@ checks:
       - reason: 'Microsoft Edge Update scheduled task'
         value_matches: 'Microsoft\\EdgeUpdate\\MicrosoftEdgeUpdate\.exe'
         signer: 'Microsoft'
-      - reason: 'Windows Shell task ComHandler server'
-        value_matches: '(?i)^(%windir%|%systemroot%|C:\\Windows)\\system32\\shell32\.dll$'
-        signer: 'Microsoft'
 
   # T1137 - Office Application Startup
   office_addins:
@@ -45,14 +41,20 @@ checks:
         value_matches: '^[a-z]:\\Users\\[^\\]+\\AppData\\Local\\Microsoft\\OneDrive\\[\d.]+\\(i386\\)?File(SyncShell|CoAuthLib)(64)?\.dll$'
         signer: 'Microsoft'
 
-  # T1543 - Windows Services
+  # T1543 - Create or Modify System Process
   service_failure_command:
     allow:
-      - reason: 'No failure command configured'
+      - reason: 'Placeholder FailureCommand that inbox services ship'
         value_matches: '^not used$'
       - reason: 'NVIDIA display container service recovery'
-        value_matches: 'NVIDIA Corporation\\.*\\NvContainerRecovery\.bat'
+        value_matches: 'NVIDIA Corporation\\[^\\]+\\NvContainerRecovery\.bat'
         signer: 'Nvidia'
+
+  windows_service_dll:
+    allow:
+      - reason: 'Built-in OS service DLL'
+        value_matches: 'system32\\'
+        signer: 'Microsoft'
 
   windows_service_image_path:
     allow:
@@ -60,10 +62,10 @@ checks:
         value_matches: 'svchost\.exe\s+-k\b'
         signer: 'Microsoft'
       - reason: 'Inbox kernel driver service that omits ImagePath'
-        value_matches: '(?i)^(Beep|CimFS|exfat|fastfat|Fs_Rec|Msfs|MsRPC|Npfs|Ntfs|Null|ReFS|ReFSv1|Wof)\.sys$'
+        value_matches: '^(Beep|CimFS|exfat|fastfat|Fs_Rec|Msfs|MsRPC|Npfs|Ntfs|Null|ReFS|ReFSv1|Wof)\.sys$'
         signer: 'Microsoft'
       - reason: 'Built-in OS service'
-        value_matches: '(system32|syswow64|\\servicing\\|Microsoft\.NET\\|Windows Media Player)\\'
+        value_matches: '(system32|syswow64|\\servicing|Microsoft\.NET|Windows Media Player)\\'
         signer: 'Microsoft'
       - reason: 'Windows Defender / ATP service'
         value_matches: 'Windows Defender'
@@ -72,25 +74,13 @@ checks:
         value_matches: 'msiexec\.exe'
         signer: 'Microsoft'
       - reason: 'Microsoft Edge / Edge Update service'
-        value_matches: 'Microsoft\\(EdgeUpdate\\MicrosoftEdgeUpdate|Edge\\.*\\elevation_service)\.exe'
+        value_matches: 'Microsoft\\(EdgeUpdate\\MicrosoftEdgeUpdate|Edge\\Application\\[\d.]+\\elevation_service)\.exe'
         signer: 'Microsoft'
       - reason: 'Google Chrome / Update service'
-        value_matches: 'Google\\(GoogleUpdater\\.*\\updater|Chrome\\.*\\elevation_service)\.exe'
+        value_matches: 'Google\\(GoogleUpdater\\[\d.]+\\updater|Chrome\\Application\\[\d.]+\\elevation_service)\.exe'
         signer: 'Google'
-      - reason: 'Windows TrustedInstaller'
-        value_matches: 'TrustedInstaller\.exe'
-        signer: 'Microsoft'
       - reason: 'Windows Subsystem for Linux service'
         value_matches: 'WSL\\wslservice\.exe'
-        signer: 'Microsoft'
-      - reason: '.NET Framework shared hosting'
-        value_matches: 'Microsoft\.NET\\.*\\SMSvcHost\.exe'
-        signer: 'Microsoft'
-
-  windows_service_dll:
-    allow:
-      - reason: 'Built-in OS service DLL'
-        value_matches: 'system32\\'
         signer: 'Microsoft'
 
   # T1546 - Event Triggered Execution
@@ -112,7 +102,7 @@ checks:
         value_matches: '\\system32\\'
         signer: 'Microsoft'
       - reason: 'Microsoft application in Program Files'
-        value_matches: '(?i)\\Program Files( \(x86\))?\\'
+        value_matches: '(\\Program Files( \(x86\))?|%(Common)?ProgramFiles(\(x86\))?%)\\'
         signer: 'Microsoft'
       - reason: 'Google Chrome application path'
         value_matches: 'Google\\Chrome\\Application\\chrome\.exe'
@@ -120,23 +110,13 @@ checks:
 
   assistive_technology:
     allow:
-      - reason: 'Default Windows accessibility tool (.exe)'
-        value_matches: '(?i)(EoAExperiences|LiveCaptions|Magnify|Narrator|osk|sapisvr|VoiceAccess)\.exe'
+      - reason: 'Default Windows accessibility tool program'
+        value_matches: '(EoAExperiences|LiveCaptions|Magnify|Narrator|osk|sapisvr|VoiceAccess)\.exe'
         signer: 'Microsoft'
-      - reason: 'Default Windows accessibility tool (bare name)'
-        value_matches: '(?i)^(cursorindicator|livecaptions|magnifierpane|narrator|osk|speechreco|voiceaccess)$'
-      - reason: 'Default Windows accessibility tool (bare name, Screen Tint)'
-        value_matches: '(?i)^screentint$'
+      - reason: 'Default Windows accessibility tool named in a Configuration list'
+        value_matches: '^(cursorindicator|livecaptions|magnifierpane|narrator|osk|screentint|speechreco|voiceaccess)$'
 
-  wmi_event_subscription:
-    allow:
-      - reason: 'Stock Service Control Manager event subscription'
-        value_matches: '^NTEventLogEventConsumer "SCM Event Log Consumer" bound to filter "SCM Event Log Filter"'
-
-  # Each rule pins both the source CLSID and the forwarding target; matching the
-  # target alone would also suppress an attacker who repoints an unrelated CLSID
-  # at one of these classes. Every target was resolved to a Microsoft-shipped
-  # COM server before being listed.
+  # Each rule also pins the source CLSIDs, so another CLSID repointed there is reported.
   com_treat_as:
     allow:
       - reason: 'Shipped Microsoft TreatAs forwarding to packager.dll'
@@ -182,7 +162,7 @@ checks:
   disk_cleanup_handler:
     allow:
       - reason: 'Built-in disk cleanup handler'
-        value_matches: '\\system32\\'
+        value_matches: '\\(system32|syswow64)\\'
         signer: 'Microsoft'
       - reason: 'Built-in disk cleanup DLL'
         value_matches: '(ieframe|shell32|dataclen|setupcln)\.dll$'
@@ -191,14 +171,14 @@ checks:
   file_association_hijack:
     allow:
       - reason: 'Default system handler shipped in the OS or Program Files'
-        value_matches: '(?i)^"?(%SystemRoot%|%ProgramFiles(\(x86\))?%|C:\\Windows|C:\\Program Files( \(x86\))?)\\'
+        value_matches: '^"?(%SystemRoot%|%ProgramFiles(\(x86\))?%|C:\\Windows|C:\\Program Files( \(x86\))?)\\'
         signer: 'Microsoft'
       - reason: 'Default self-executing handler for executable file classes'
-        path_matches: '(?i)\\Classes\\(exe|bat|cmd|com|pif|scr)file\\shell\\open\\command$'
+        path_matches: '\\Classes\\(exe|bat|cmd|com|pif|scr)file\\shell\\open\\command$'
         value_matches: '^"%1"(\s+%\*)?$'
       - reason: 'Default Windows Script Host handler for script file classes'
-        path_matches: '(?i)\\Classes\\(JSE?|VBS|VBE|WS[FH])File\\shell\\open\\command$'
-        value_matches: '(?i)^"?(%SystemRoot%|C:\\Windows)\\System32\\[WC]Script\.exe"?\s+"%1"\s+%\*$'
+        path_matches: '\\Classes\\(JSE?|VBS|VBE|WS[FH])File\\shell\\open\\command$'
+        value_matches: '^"?(%SystemRoot%|C:\\Windows)\\System32\\[WC]Script\.exe"?\s+"%1"\s+%\*$'
         signer: 'Microsoft'
 
   netsh_helper:
@@ -221,24 +201,19 @@ checks:
   telemetry_controller:
     allow:
       - reason: 'Built-in compatibility appraiser command'
-        value_matches: '(?i)^(%windir%|%systemroot%|C:\\Windows)\\system32\\CompatTelRunner\.exe'
+        value_matches: '^(%windir%|%systemroot%|C:\\Windows)\\system32\\CompatTelRunner\.exe'
         signer: 'Microsoft'
       - reason: 'Inbox compatibility appraiser telemetry DLL'
-        value_matches: '(?i)^(aeinv|aemarebackup|appraiser|devinv|generaltel|invagent)\.dll$'
+        value_matches: '^(aeinv|aemarebackup|appraiser|devinv|generaltel|invagent)\.dll$'
         signer: 'Microsoft'
       - reason: 'Inbox compatibility appraiser exported entry point'
-        value_matches: '(?i)^(BackupMareData|CreateDeviceInventory|DoScheduledTelemetryRun|GetApplicationKBs|RunGeneralTelemetry|RunUpdate|UpdateAvStatus|UpdateSoftwareInventoryW)( invsvc)?$'
-        signer: 'Microsoft'
+        value_matches: '^(BackupMareData|CreateDeviceInventory|DoScheduledTelemetryRun|GetApplicationKBs|RunGeneralTelemetry|RunUpdate|UpdateAvStatus|UpdateSoftwareInventoryW)( invsvc)?$'
 
-  # Registrations here are per-user, so every value sits under AppData and the
-  # location alone proves nothing; only the signer settles it, and only once the
-  # resource index is stripped and the image resolved from the collection. The
-  # Office forms cache is the exception: generated, unsigned, pinned by name.
   typelib_hijack:
     allow:
       - reason: 'Microsoft-signed type library'
         signer: 'Microsoft'
-      - reason: 'Office forms type library cache'
+      - reason: 'Office forms type library cache, generated unsigned per user'
         value_matches: '^[a-z]:\\Users\\[^\\]+\\AppData\\Local\\Temp\\(Excel|Word|PowerPoint|Outlook|Access)\d+\.\d+\\MSForms\.exd$'
 
   wer_runtime_exception:
@@ -246,6 +221,9 @@ checks:
       - reason: 'Known WER helper module'
         value_matches: '(mscordacwks|iertutil|msiwer|wbiosrvc|msedge_wer)\.dll'
         signer: 'Microsoft'
+      - reason: 'Known WER helper module of the .NET runtime'
+        value_matches: '(Microsoft\.NET\\Framework(64)?\\v[\d.]+|Microsoft\.NETCore\.App\\[\d.]+)\\(mscordacwks|mscordaccore)\.dll$'
+        signer: '.NET'
       - reason: 'Google Chrome WER helper'
         value_matches: 'chrome_wer\.dll'
         signer: 'Google'
@@ -253,16 +231,21 @@ checks:
   windows_terminal:
     allow:
       - reason: 'Default Windows shell'
-        value_matches: '(?i)^(%SystemRoot%\\System32\\)?cmd\.exe$'
+        value_matches: '^(%SystemRoot%\\System32\\)?cmd\.exe$'
         signer: 'Microsoft'
       - reason: 'Default PowerShell'
-        value_matches: '(?i)^(%SystemRoot%\\System32\\WindowsPowerShell\\v1\.0\\)?powershell\.exe$'
+        value_matches: '^(%SystemRoot%\\System32\\WindowsPowerShell\\v1\.0\\)?powershell\.exe$'
         signer: 'Microsoft'
       - reason: 'Default PowerShell 7+'
-        value_matches: '(?i)^pwsh\.exe$'
+        value_matches: '^pwsh\.exe$'
         signer: 'Microsoft'
 
-  # T1547 - Boot/Logon Persistence
+  wmi_event_subscription:
+    allow:
+      - reason: 'Stock Service Control Manager event subscription'
+        value_matches: '^NTEventLogEventConsumer "SCM Event Log Consumer" bound to filter "SCM Event Log Filter"'
+
+  # T1547 - Boot or Logon Autostart Execution
   active_setup:
     allow:
       - reason: 'Built-in active setup component'
@@ -271,25 +254,29 @@ checks:
       - reason: 'Built-in 32-bit active setup component'
         value_matches: '\\syswow64\\'
         signer: 'Microsoft'
+      - reason: 'Built-in ShellComponent DLL that shell32 loads from System32'
+        value_matches: '^(themeui|shell32)\.dll$'
+        signer: 'Microsoft'
       - reason: 'Built-in media/IE setup'
         value_matches: '(unregmp2|ie4uinit)\.exe'
         signer: 'Microsoft'
       - reason: 'Google Chrome per-user setup'
-        value_matches: 'Google\\Chrome\\Application\\.*\\Installer\\chrmstp\.exe'
+        value_matches: 'Google\\Chrome\\Application\\[\d.]+\\Installer\\chrmstp\.exe'
         signer: 'Google'
       - reason: 'Microsoft Edge per-user setup'
-        value_matches: 'Microsoft\\Edge\\Application\\.*\\Installer\\setup\.exe'
+        value_matches: 'Microsoft\\Edge\\Application\\[\d.]+\\Installer\\setup\.exe'
         signer: 'Microsoft'
 
   authentication_packages:
     allow:
-      - reason: 'Default auth package'
+      - reason: 'Default authentication package'
         value_matches: '^msv1_0$'
+        signer: 'Microsoft'
 
   boot_execute:
     allow:
       - reason: 'Default Windows boot-time disk check'
-        value_matches: '^autocheck\s+autochk'
+        value_matches: '^autocheck[ \t]+autochk([ \t]|$)'
 
   explorer_bho:
     allow:
@@ -300,7 +287,7 @@ checks:
   explorer_context_menu:
     allow:
       - reason: 'Built-in context menu handler'
-        value_matches: '(\\system32\\|\\Windows Defender\\)'
+        value_matches: '(\\system32\\|\\SysWOW64\\|\\Windows Defender\\)'
         signer: 'Microsoft'
       - reason: 'OneDrive sync status shell extension'
         value_matches: '^[a-z]:\\Users\\[^\\]+\\AppData\\Local\\Microsoft\\OneDrive\\[\d.]+\\(i386\\)?FileSyncShell(64)?\.dll$'
@@ -308,8 +295,9 @@ checks:
       - reason: 'Built-in shell extension DLL'
         value_matches: '(shell32|ieframe)\.dll$'
         signer: 'Microsoft'
-      - reason: '7-Zip context menu handler'
-        value_matches: '7-Zip\\7-zip\.dll'
+      - reason: '7-Zip context menu handler, shipped unsigned'
+        path_matches: '^HKLM\\SOFTWARE\\Classes\\'
+        value_matches: '^"?(%ProgramFiles(\(x86\))?%|[a-z]:\\Program Files( \(x86\))?)\\7-Zip\\7-zip(32)?\.dll"?$'
 
   print_monitors:
     allow:
@@ -346,7 +334,7 @@ checks:
         value_matches: 'System32\\OneDriveSetup\.exe'
         signer: 'Microsoft'
       - reason: 'Microsoft Edge WebView cleanup'
-        value_matches: 'Microsoft\\EdgeWebView\\.*\\Installer\\setup\.exe'
+        value_matches: 'Microsoft\\EdgeWebView\\Application\\[\d.]+\\Installer\\setup\.exe'
         signer: 'Microsoft'
       - reason: 'Windows Mail address book'
         value_matches: 'Windows Mail\\wab\.exe'
@@ -356,6 +344,7 @@ checks:
     allow:
       - reason: 'Default Windows SSP'
         value_matches: '^(kerberos|msv1_0|schannel|wdigest|tspkg|pku2u|cloudap)$'
+        signer: 'Microsoft'
 
   session_manager_subsystems:
     allow:
@@ -363,10 +352,16 @@ checks:
         value_matches: 'csrss\.exe'
         signer: 'Microsoft'
 
+  setup_execute:
+    allow:
+      - reason: 'Servicing queue that Windows runs while updates are pending'
+        value_matches: '\\poqexec\.exe /display_progress'
+        signer: 'Microsoft'
+
   shell_launcher:
     allow:
       - reason: 'Default shell launcher IniFileMapping'
-        value_matches: '^sys:'
+        value_matches: '^SYS:Microsoft\\Windows NT\\CurrentVersion\\Winlogon$'
 
   time_providers:
     allow:
@@ -377,11 +372,6 @@ checks:
         value_matches: 'vmictimeprovider\.dll$'
         signer: 'Microsoft'
 
-  winlogon_notify_packages:
-    allow:
-      - reason: 'Default notification package'
-        value_matches: '^scecli$'
-
   winlogon_shell:
     allow:
       - reason: 'Default Windows shell'
@@ -391,28 +381,32 @@ checks:
   winlogon_userinit:
     allow:
       - reason: 'Default Windows userinit'
-        value_matches: '(?i)^(([a-z]:\\Windows|%windir%|%systemroot%)\\system32\\)?userinit\.exe$'
+        value_matches: '^(([a-z]:\\Windows|%windir%|%systemroot%)\\system32\\)?userinit\.exe$'
         signer: 'Microsoft'
 
   winlogon_vmapplet:
     allow:
       - reason: 'Default Windows virtual memory applet'
-        value_matches: '(?i)^SystemPropertiesPerformance\.exe /pagefile$'
+        value_matches: '^SystemPropertiesPerformance\.exe /pagefile$'
         signer: 'Microsoft'
 
   # T1556 - Modify Authentication Process
   lsa_password_filter:
     allow:
-      - reason: 'Default Windows Security Configuration Engine'
-        value_matches: '^scecli$'
+      - reason: 'Default Windows password filters'
+        value_matches: '^(rassfm|scecli)$'
+        signer: 'Microsoft'
 
   network_provider_dll:
     allow:
       - reason: 'Default Windows network provider'
-        value_matches: '(ntlanman|davclnt|rdpnp|drprov|P9NP|vmhgfs)\.dll$'
+        value_matches: '(ntlanman|davclnt|rdpnp|drprov|P9NP)\.dll$'
         signer: 'Microsoft'
+      - reason: 'VMware Tools shared folders network provider'
+        value_matches: 'vmhgfs\.dll$'
+        signer: 'VMware'
 
-  # T1574 - DLL Hijacking
+  # T1574 - Hijack Execution Flow
   autodial_dll:
     allow:
       - reason: 'Default autodial DLL'
@@ -421,8 +415,6 @@ checks:
 
   diagtrack_listener_dll:
     allow:
-      # The value names a trace log. A log is written and nothing runs it, so
-      # there is no signature to require of it.
       - reason: 'Default DiagTrack listener trace log'
         value_matches: 'Diagtrack-Listener\.etl$'
 
@@ -441,26 +433,35 @@ checks:
         value_matches: '(System32|SysWOW64)\\hhctrl\.ocx$'
         signer: 'Microsoft'
 
-  mapi32_dll_path:
-    allow:
-      - reason: 'Default Windows Live Hotmail MAPI provider'
-        value_matches: '^(%ProgramFiles(\(x86\))?%|[a-z]:\\Program Files( \(x86\))?)\\Internet Explorer\\hmmapi\.dll$'
-        signer: 'Microsoft'
-
   known_dlls:
     allow:
       - reason: 'Default Windows KnownDLL entry'
-        value_matches: '^(advapi32|clbcatq|combase|COMDLG32|COML2|CoreMessaging|CoreUIComponents|CRYPT32|difxapi|gdi32|gdiplus|GDI32Full|IMAGEHLP|IMM32|kernel32|KERNELBASE|MFC42u|MSCTF|MSVCP_WIN|MSVCRT|NORMALIZ|NSI|ntdll|OLEAUT32|OLE32|RPCRT4|sechost|Setupapi|SHCORE|SHELL32|shlwapi|TextShaping|ucrtbase|USER32|win32u|WINTRUST|WS2_32|WLDAP32)\.dll$'
+        value_matches: '^(advapi32|clbcatq|combase|COMDLG32|COML2|CoreMessaging|CoreUIComponents|CRYPT32|difxapi|gdi32|GDI32Full|gdiplus|IMAGEHLP|IMM32|kernel32|KERNELBASE|MFC42u|MSCTF|MSVCP_WIN|MSVCRT|NORMALIZ|NSI|ntdll|OLE32|OLEAUT32|PSAPI|RPCRT4|sechost|Setupapi|SHCORE|SHELL32|shlwapi|TextShaping|ucrtbase|USER32|win32u|WINTRUST|WLDAP32|wow64|wow64cpu|wow64win|WS2_32)\.dll$'
         signer: 'Microsoft'
-      - reason: 'Default Windows KnownDLL entry for ARM64 emulation on x64'
+      - reason: 'Default KnownDLL entry of a Windows on ARM emulator, absent on x64'
         value_matches: '^(wowarmhw|xtajit|xtajitf|xtajitse|xtajit64|xtajit64se)\.dll$'
       - reason: 'Microsoft-signed KnownDLL entry'
         signer: 'Microsoft'
 
+  known_managed_debugging_dlls:
+    allow:
+      - reason: 'Default data access DLL shipped beside a Microsoft runtime'
+        value_matches: '(System32|SysWOW64|Microsoft\.NET\\Framework(64)?\\v[\d.]+|Microsoft\.NETCore\.App\\[\d.]+)\\(mscordacwks|mscordaccore|mrt_map)\.dll$'
+        signer: 'Microsoft'
+      - reason: 'Default data access DLL shipped beside the .NET runtime'
+        value_matches: '(Microsoft\.NET\\Framework(64)?\\v[\d.]+|Microsoft\.NETCore\.App\\[\d.]+)\\(mscordacwks|mscordaccore)\.dll$'
+        signer: '.NET'
+
   lsa_extensions:
     allow:
       - reason: 'Default LSA extension'
-        value_matches: '^lsasrv\.dll$'
+        value_matches: '^(efslsaext|lsasrv)\.dll$'
+        signer: 'Microsoft'
+
+  mapi32_dll_path:
+    allow:
+      - reason: 'Default Windows Live Hotmail MAPI provider'
+        value_matches: '^(%ProgramFiles(\(x86\))?%|[a-z]:\\Program Files( \(x86\))?)\\Internet Explorer\\hmmapi\.dll$'
         signer: 'Microsoft'
 
   minidump_auxiliary_dlls:
@@ -468,17 +469,18 @@ checks:
       - reason: 'Default auxiliary DLL shipped beside a Microsoft runtime module'
         value_matches: '(System32|SysWOW64|Microsoft\.NET\\Framework(64)?\\v[\d.]+|Microsoft\.NETCore\.App\\[\d.]+)\\(mscordacwks|mscordaccore|Chakradiag|jscript9diag|mrt_map)\.dll$'
         signer: 'Microsoft'
+      - reason: 'Default auxiliary DLL shipped beside the .NET runtime'
+        value_matches: '(Microsoft\.NET\\Framework(64)?\\v[\d.]+|Microsoft\.NETCore\.App\\[\d.]+)\\(mscordacwks|mscordaccore)\.dll$'
+        signer: '.NET'
 
   msdtc_xa_dll:
     allow:
-      # Windows ships neither file: they belong to an Oracle client. The default
-      # names therefore rate LOW until a file signed by Oracle stands behind them.
-      - reason: 'Default MSDTC XA/OCI DLL'
-        value_matches: '^(xa80|oci)\.dll$'
+      - reason: 'Oracle client XA and OCI DLLs that MSDTC names by default'
+        value_matches: '^%systemroot%\\system32\\(xa80|SQLLib80|oci)\.dll$'
         signer: 'Oracle'
 
   winsock_auto_proxy:
     allow:
       - reason: 'Default Winsock provider'
-        value_matches: '(mswsock|napinsp|nlansp_c|winrnr|wshbth)\.dll$'
+        value_matches: '(mswsock|napinsp|NLAapi|nlansp_c|winrnr|wshbth)\.dll$'
         signer: 'Microsoft'

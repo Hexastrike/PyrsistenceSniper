@@ -1,19 +1,30 @@
-# PyrsistenceSniper: Offline Windows and Linux Persistence Detection
+<div align="center">
 
-[![PyPI](https://img.shields.io/pypi/v/pyrsistencesniper?color=blue)](https://pypi.org/project/pyrsistencesniper/)
-[![CI](https://github.com/Hexastrike/PyrsistenceSniper/actions/workflows/ci.yml/badge.svg)](https://github.com/Hexastrike/PyrsistenceSniper/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/Hexastrike/PyrsistenceSniper/graph/badge.svg)](https://codecov.io/gh/Hexastrike/PyrsistenceSniper)
-[![Python](https://img.shields.io/badge/python-3.11--3.14-3776AB?logo=python&logoColor=white)](https://pypi.org/project/pyrsistencesniper/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Hexastrike/PyrsistenceSniper/blob/main/LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)](https://github.com/Hexastrike/PyrsistenceSniper)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Hexastrike/PyrsistenceSniper/main/assets/logo-white.png">
+  <img src="https://raw.githubusercontent.com/Hexastrike/PyrsistenceSniper/main/assets/logo.png" alt="PyrsistenceSniper" width="220">
+</picture>
+
+# PyrsistenceSniper
+
+**Offline Windows and Linux Persistence Detection**
+
+[![PyPI](https://img.shields.io/pypi/v/pyrsistencesniper?color=blue)](https://pypi.org/project/pyrsistencesniper/) [![CI](https://github.com/Hexastrike/PyrsistenceSniper/actions/workflows/ci.yml/badge.svg)](https://github.com/Hexastrike/PyrsistenceSniper/actions/workflows/ci.yml) [![codecov](https://codecov.io/gh/Hexastrike/PyrsistenceSniper/graph/badge.svg)](https://codecov.io/gh/Hexastrike/PyrsistenceSniper) [![Python](https://img.shields.io/badge/python-3.11--3.14-3776AB?logo=python&logoColor=white)](https://pypi.org/project/pyrsistencesniper/) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Hexastrike/PyrsistenceSniper/blob/main/LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)](https://github.com/Hexastrike/PyrsistenceSniper)
 
 We took PersistenceSniper, merged it with Python, and misspelled it on purpose. Meet **Py**rsistenceSniper.
 
-Point it at a KAPE dump, a Velociraptor or UAC collection, or a mounted disk image and get offline persistence detection for Windows and Linux in seconds. No live system access, no admin privileges, no PowerShell. Runs on Windows, Linux, and macOS.
+Point it at a KAPE dump, a Velociraptor or UAC collection, or a mounted disk image and get offline persistence detection for Windows and Linux in seconds.<br>
+No live system access, no admin privileges, no PowerShell. Runs on Windows, Linux, and macOS.
+
+[Key Features](#-key-features) • [Installation](#-installation) • [Usage](#-usage) • [How It Works](#-how-it-works) • [Supported Checks](#%EF%B8%8F-supported-checks) • [Detection Profiles](#%EF%B8%8F-detection-profiles) • [Development](#%EF%B8%8F-development) • [Roadmap](#%EF%B8%8F-roadmap)
+
+</div>
+
+---
 
 ## 🚀 Key Features
 
-- **Wide persistence coverage**: 130 checks across 11 MITRE ATT&CK techniques. Run keys, services, COM hijacking, scheduled tasks, WMI subscriptions, Office add-ins, IFEO injection, accessibility backdoors, startup folders, LSA packages, and more on Windows. Cron, systemd services, and SSH keys on Linux.
+- **Wide persistence coverage**: 166 checks across 13 MITRE ATT&CK techniques. Run keys, services, COM hijacking, scheduled tasks, WMI subscriptions, Office add-ins, IFEO injection, accessibility backdoors, startup folders, LSA packages, and more on Windows. Cron, at and anacron jobs, systemd services and timers, shell startup files, SSH keys and commands, PAM modules, sudoers rules, kernel modules, udev rules, and more on Linux.
 - **Windows and Linux, one command**: The operating system is detected from the layout of the collection.
 - **Signature-based filtering**: On Windows, Authenticode signatures that verify against the file separate real persistence from OS defaults. This catches swapped binaries and DLL proxying, which value-based whitelists miss.
 - **Custom detection profiles**: YAML allow and block rules, globally or per check.
@@ -85,6 +96,8 @@ The operating system is detected from that layout. If it matches neither, name t
 | `--update-lolbins` | Download the LOLBin lists (LOLBAS for Windows, GTFOBins for Linux) into the user cache and exit |
 | `-v, --verbose` | Enable debug logging to stderr |
 
+`--mft` is for Windows scans and `--bodyfile` for Linux scans. A scan that is given the other system's option, or both, stops with an error before any check runs.
+
 ### Examples
 
 ```bash
@@ -121,7 +134,7 @@ python -m pyrsistencesniper --list-checks
 
 ### Linux collections
 
-A triage collection usually leaves out the system's programs, and symbolic links often get lost when it is collected or unpacked. A bodyfile closes that gap. It is The Sleuth Kit's listing of every file with its mode, owner, link target and inode times, taken from the original filesystem. UAC writes one into its `bodyfile/` folder, and `fls -r -m / <device>` makes one from a disk image. A bodyfile beside the root is picked up automatically when it describes the same host.
+A triage collection usually leaves out the system's programs, and symbolic links often get lost when it is collected or unpacked. A bodyfile closes that gap. It is the plain-text file listing that forensic tools exchange, one line per file with its mode, owner, link target and inode times, taken from the original filesystem. UAC writes one into its `bodyfile/` folder, and `fls -r -m / <device>` makes one from a disk image. A bodyfile beside the root is picked up automatically when it describes the same host.
 
 With a bodyfile, a finding shows whether its target exists, where a link points, whether a systemd unit is enabled, and when its file last changed. Without one, those fields stay blank and there are no change timestamps.
 
@@ -140,7 +153,7 @@ python -m pyrsistencesniper /path/to/SYSTEM -v
 python -m pyrsistencesniper /path/to/SOFTWARE --format csv --output results.csv
 ```
 
-Supported standalone artifacts: `SYSTEM`, `SOFTWARE`, `SAM`, `SECURITY`, `NTUSER.DAT`, `UsrClass.dat`, `DEFAULT`, `Amcache.hve`.
+Supported standalone artifacts: `SYSTEM`, `SOFTWARE`, `SAM`, `DEFAULT`, `NTUSER.DAT`, `UsrClass.dat`.
 
 PyrsistenceSniper auto-detects standalone mode and runs only the checks that apply to the given hive. A single hive comes without a filesystem, so file existence, hashes and signers stay empty.
 
@@ -148,13 +161,13 @@ PyrsistenceSniper auto-detects standalone mode and runs only the checks that app
 
 PyrsistenceSniper runs each finding through a multi-stage pipeline:
 
-1. **Plugin execution**: Each check reads the artifacts it knows. Registry hives, scheduled task XMLs, and WMI repositories on Windows. Cron tables, systemd units, and `authorized_keys` files on Linux.
+1. **Plugin execution**: Each check reads the artifacts it knows. Registry hives, scheduled task XMLs, and WMI repositories on Windows. Cron tables, systemd units, shell startup files, and the SSH, PAM and sudo configuration on Linux.
 2. **Resolution**: Findings are enriched with file existence, SHA-256 hash, signer, LOLBin classification, OS directory detection, and short triage notes.
 3. **Severity classification**: Each finding is classified as `HIGH` (block rule match), `MEDIUM` (no rules match), `LOW` (partial allow match), or `INFO` (full allow match), then filtered by `--min-severity`. Plugins also reject invalid data (empty values, non-executable flags) unconditionally. On Windows this cuts output by 80 to 90% in most environments.
 4. **Change timeline**: Each finding gets an approximate last-change timestamp, taken only from evidence that copying cannot rewrite.
 5. **Output**: Findings are rendered in the requested format.
 
-Console output groups findings by MITRE technique and warns when an evidence source or a check produced nothing because it failed. CSV, XLSX and HTML list those gaps as `ERROR` rows ahead of the findings. CSV and XLSX include all columns. HTML produces a standalone report: searchable, sortable, with a chevron on every row that expands the full finding and every timestamp candidate that was considered.
+Console output groups findings by MITRE technique and warns when an evidence source or a check failed and produced nothing. CSV, XLSX and HTML list those gaps as `ERROR` rows ahead of the findings, and CSV and XLSX carry every column. The HTML report is a single standalone file with a search across all fields and columns you can sort and filter. Each row expands to the full finding and every timestamp candidate that was considered.
 
 ### Output columns
 
@@ -190,7 +203,7 @@ On Linux the set is the [GTFOBins](https://gtfobins.org/) list. An entry is flag
 | System | Evidence | Dates |
 |--------|----------|-------|
 | Windows | A file's `$MFT` record | File-backed findings |
-| Windows | A matching event log entry: task registered, updated or deleted (`4698`, `4699`, `106`, `140`, `141`), service installed (`7045`) | Scheduled tasks and services |
+| Windows | A matching event log entry: task registered, updated or deleted (`4698`, `4702`, `4699`, `106`, `140`, `141`), service installed (`7045`) | Scheduled tasks and services |
 | Windows | A Sysmon registry value event (`13`) that names the value | Registry findings, where Sysmon was logging |
 | Linux | A file's bodyfile entry | The file a finding was read from |
 
@@ -205,7 +218,7 @@ On Linux the timestamp candidate shown in the HTML report also carries the inode
 | Value | Meaning |
 |-------|---------|
 | `NOT_RUN` | The timeline pass was switched off with `--no-timeline` |
-| `NOT_APPLICABLE` | Nothing could ever date this kind of finding |
+| `NOT_APPLICABLE` | No evidence source applies: nothing dates this kind of finding, or the key belongs to a user whose SID the image does not record |
 | `NO_ARTIFACT` | Evidence was declared, but the `$MFT`, event log, or bodyfile it needs was absent or cleared. Going back for that artifact would fill the cell |
 | `NO_MATCH` | The artifact was read and had nothing to say about this entry |
 | `REJECTED` | Times were found and every one of them was implausible |
@@ -214,20 +227,20 @@ Supply an externally collected `$MFT` with `--mft` or a bodyfile with `--bodyfil
 
 ## 🛡️ Supported Checks
 
-130 persistence checks across 11 MITRE ATT&CK techniques: 125 for Windows and 5 for Linux. Run `python -m pyrsistencesniper --list-checks` for every check with its ID and sub-technique. The ID is what `--technique` and per-check profile rules take, and every finding carries it in the `Check ID` column.
+166 persistence checks across 13 MITRE ATT&CK techniques: 125 for Windows and 41 for Linux. Run `python -m pyrsistencesniper --list-checks` for every check with its ID and sub-technique. The ID is what `--technique` and per-check profile rules take, and every finding carries it in the `Check ID` column.
 
 ### Windows
 
 | MITRE ID | Technique | Covers |
 |----------|-----------|--------|
-| T1037 | Boot/Logon Initialization Scripts | Logon scripts, Group Policy scripts |
+| T1037 | Boot or Logon Initialization Scripts | Logon scripts, Group Policy scripts |
 | T1053 | Scheduled Task/Job | Scheduled task files, hidden tasks, ghost tasks |
 | T1098 | Account Manipulation | Administrators group membership, RID hijacking |
 | T1137 | Office Application Startup | Add-ins, default templates, test DLL, DLL overrides, Outlook home page, VBA monitors |
 | T1197 | BITS Jobs | Job notification commands |
 | T1543 | Create or Modify System Process | Service image paths, service DLLs, failure commands |
 | T1546 | Event Triggered Execution | WMI event subscriptions, COM hijacking, IFEO and Silent Process Exit, AeDebug and WER debuggers, accessibility features, AppInit and AppCert DLLs, application shims, AMSI providers, netsh helpers, file association and protocol handlers, screensaver, PowerShell profiles, cmd AutoRun, Windows Terminal profiles, Power Automate flows, and more |
-| T1547 | Boot/Logon Autostart Execution | Run keys, startup folders, Winlogon values, Active Setup, LSA authentication and security packages, LSA protection settings, boot and session manager execution, print monitors and processors, time providers, Explorer extensions, RDP and Terminal Services startup, Shell Launcher, and more |
+| T1547 | Boot or Logon Autostart Execution | Run keys, startup folders, Winlogon values, Active Setup, LSA authentication and security packages, LSA protection settings, boot and session manager execution, print monitors and processors, time providers, Explorer extensions, RDP and Terminal Services startup, Shell Launcher, and more |
 | T1556 | Modify Authentication Process | LSA password filters, network provider DLLs |
 | T1564 | Hide Artifacts | Hidden local accounts |
 | T1574 | Hijack Execution Flow | .NET profilers, startup hooks and AppDomainManager, KnownDLLs and DLL search order, the DiagTrack trace log, DLL overrides for MSDTC, DNS server, SNMP, Search and Winsock, Group Policy extensions, LSA extensions, and more |
@@ -236,9 +249,16 @@ Supply an externally collected `$MFT` with `--mft` or a bodyfile with `--bodyfil
 
 | MITRE ID | Technique | Covers |
 |----------|-----------|--------|
-| T1053 | Scheduled Task/Job | System crontabs, per-user crontabs, periodic cron scripts |
-| T1098 | Account Manipulation | SSH authorized keys, including forced commands |
-| T1543 | Create or Modify System Process | systemd system services, including drop-ins |
+| T1037 | Boot or Logon Initialization Scripts | `rc.local`, System V and OpenRC init scripts, `inittab`, message-of-the-day scripts, SSH rc files |
+| T1053 | Scheduled Task/Job | System crontabs, per-user crontabs, periodic cron scripts, anacron jobs, at jobs, systemd system and user timers |
+| T1098 | Account Manipulation | SSH authorized keys, including forced commands and the key files `AuthorizedKeysFile` adds, service accounts with a password, members of the groups sudoers rules name |
+| T1136 | Create Account | Accounts other than root with user ID 0 |
+| T1543 | Create or Modify System Process | systemd system and user services, including drop-ins, systemd generators, D-Bus services |
+| T1546 | Event Triggered Execution | Shell startup files, udev rules, APT hooks, Python startup hooks, SSH daemon and client commands, network hook scripts, git configuration commands, logrotate scripts |
+| T1547 | Boot or Logon Autostart Execution | XDG autostart entries, kernel modules loaded at boot, modprobe install and remove commands |
+| T1548 | Abuse Elevation Control Mechanism | sudoers rules, doas rules, polkit rule files |
+| T1556 | Modify Authentication Process | PAM modules, `pam_exec` commands |
+| T1574 | Hijack Execution Flow | `/etc/ld.so.preload`, `LD_PRELOAD` and `LD_AUDIT` in environment files and service units |
 
 ## ⚙️ Detection Profiles
 
@@ -270,11 +290,11 @@ checks:
 
 Each operating system ships a built-in profile. A profile passed with `--profile` replaces it, so start from a copy of `pyrsistencesniper/windows/profile.yaml` to keep the Windows defaults.
 
-A profile that cannot be applied as written stops the scan, with a message naming the place. That covers a missing file, an unknown key, a rule field that is not text, an `enabled` that is not `true` or `false`, and an invalid regular expression.
+A profile that cannot be applied as written stops the scan, with a message naming the place. That covers a missing file, a file in neither UTF-8 nor UTF-16, a key repeated in one mapping, an unknown key, a rule without a condition, a rule field that is not text or is blank, a `hash` other than 64 hex digits, an `enabled` that is not `true` or `false`, and an invalid regular expression.
 
 ### Rule fields
 
-All fields are optional. Comparisons are case-insensitive.
+A rule needs at least one condition field (`signer`, `path_matches`, `value_matches` or `hash`). Comparisons are case-insensitive.
 
 | Field | Match Type | Description |
 |-------|-----------|-------------|
@@ -325,8 +345,8 @@ pyrsistencesniper/
                       #   $MFT and event log evidence, built-in profile
   posix/              # Shared by Unix-like systems: image tree with symlink
                       #   resolution, bodyfile, account, shell, cron and SSH key parsers
-  linux/              # Accounts, systemd units, resolution, bodyfile evidence,
-                      #   built-in profile
+  linux/              # Accounts, systemd units, SSH, sudoers and PAM configuration,
+                      #   resolution, bodyfile evidence, built-in profile
   detection/          # Pipeline orchestration and operating system detection
   output/             # Row shaping and the console, CSV, HTML, XLSX writers
   plugins/            # Detection plugins
@@ -362,8 +382,7 @@ class LogonScripts(WindowsPlugin):
         mitre_id="T1037.001",
         description=(
             "UserInitMprLogonScript in a user's Environment key runs a "
-            "script at logon, before the desktop loads, in that user's own "
-            "context."
+            "script at each logon of that user, in that user's own context."
         ),
         targets=(
             RegistryTarget(
@@ -375,7 +394,7 @@ class LogonScripts(WindowsPlugin):
     )
 ```
 
-The base class reads the declared targets and builds the findings. A `RegistryTarget` can select one value, several, or all of them (`values`), read each direct subkey (`recurse`), add the 32-bit view (`include_wow64`), read RunOnceEx style section subkeys (`sections`), or report value names where the names are the entries (`report_names`). For custom logic (filesystem walking, cross-referencing several hives), override `run()` and return a `list[Finding]`. The plugin gets `self.context` (`machine_key`, `control_set_key`, `services`, `class_roots`, `iter_user_hives`, `inproc_server`), `self.registry` (`open_key`, `default_value`) and `self.filesystem`, whose `resolve()` maps a Windows path into the image and returns `None` for one that leaves it, and whose `files()` and `directories()` list a folder without following links. Anything a check could not read is recorded with `record_artifact_failure`, so it shows up in the report.
+The base class reads the declared targets and builds the findings. A `RegistryTarget` can select one value, several, or all of them (`values`), read each direct subkey (`recurse`), add the 32-bit view (`include_wow64`), read RunOnceEx style section subkeys (`sections`), or report value names where the names are the entries (`report_names`). For custom logic (filesystem walking, cross-referencing several hives), override `run()` and return a `list[Finding]`. The plugin gets `self.context` (`machine_key`, `control_set_key`, `services`, `class_roots`, `iter_user_hives`), `self.registry` (`open_key`, `default_value`) and `self.filesystem`, whose `resolve()` maps a Windows path into the image and returns `None` for one that leaves it, and whose `files()` and `directories()` list a folder without following links. Anything a check could not read is recorded with `record_artifact_failure`, so it shows up in the report.
 
 A Linux check has the same shape: derive from `LinuxPlugin` and declare a `FileTarget` from `pyrsistencesniper.linux.engine`, where every file found in the listed paths is one finding. The plugin gets `self.context` (accounts and their home directories) and `self.filesystem`, which resolves symbolic links inside the image.
 
