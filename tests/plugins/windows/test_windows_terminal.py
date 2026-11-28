@@ -456,6 +456,20 @@ def test_nesting_at_the_jsoncpp_stack_limit_is_read(tmp_path: Path) -> None:
     assert ledger.failures() == ()
 
 
+def test_deep_nesting_and_bracketed_names_inside_a_profile_keep_its_row(
+    tmp_path: Path,
+) -> None:
+    """Arrays nested near the limit in a profile, beside a name of brackets, keep it."""
+    plugin = _terminal_plugin(tmp_path)
+    nested = "[" * 990 + "]" * 990
+    profile = f'{{"name": "[{{]", "x": {nested}, "commandline": {_SHELL_JSON}}}'
+    settings = f'{{"profiles": {{"list": [{profile}]}}}}'
+    _write_settings(plugin, "alice", _PACKAGED, settings)
+
+    assert [finding.value for finding in plugin.run()] == [_SHELL]
+    assert ledger.failures() == ()
+
+
 @pytest.mark.parametrize(
     ("depth", "innermost"),
     [(1001, ""), (1000, "1")],

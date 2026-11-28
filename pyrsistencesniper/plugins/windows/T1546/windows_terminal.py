@@ -20,6 +20,9 @@ _SETTINGS_LOCATIONS: tuple[str, ...] = (
 )
 _MAX_SETTINGS_BYTES = 4 << 20
 _JSONCPP_STACK_LIMIT = 1000
+# Root, profiles, list, profile: deeper containers hold nothing the check reads.
+_PROFILE_DEPTH = 4
+_STRING_OR_BRACKET_RE = re.compile(r'"(?:[^"\\]|\\.)*+"|[\[\]{}]', re.DOTALL)
 
 _OPENING_BRACKETS: frozenset[str] = frozenset("{[")
 _CLOSING_BRACKETS: frozenset[str] = frozenset("}]")
@@ -142,13 +145,32 @@ def _refuse_constant(constant: str) -> object:
     raise ValueError(f"jsoncpp refuses {constant}")
 
 
+def _below_profiles_as_zero(strict_json: str) -> str:
+    """Return strict JSON with each container nested below a profile replaced by 0."""
+    pieces: list[str] = []
+    kept_until = depth = 0
+    for token in _STRING_OR_BRACKET_RE.finditer(strict_json):
+        if token[0] in _OPENING_BRACKETS:
+            depth += 1
+            if depth == _PROFILE_DEPTH + 1:
+                pieces.append(strict_json[kept_until : token.start()])
+        elif token[0] in _CLOSING_BRACKETS:
+            if depth == _PROFILE_DEPTH + 1:
+                pieces.append("0")
+                kept_until = token.end()
+            depth -= 1
+    pieces.append(strict_json[kept_until:])
+    return "".join(pieces)
+
+
 def _parsed_settings(text: str) -> object:
     """Parse settings.json as Windows Terminal does, an empty file declaring nothing."""
     if not text:
         return {}
     # jsoncpp allows raw control characters in strings.
     decoder = json.JSONDecoder(strict=False, parse_constant=_refuse_constant)
-    return decoder.decode(_as_strict_json(text))
+    # Python 3.11 decodes nesting near jsoncpp's limit past its recursion limit.
+    return decoder.decode(_below_profiles_as_zero(_as_strict_json(text)))
 
 
 def _terminal_profiles(settings: object) -> list[object]:
