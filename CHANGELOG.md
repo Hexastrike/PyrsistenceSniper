@@ -1,6 +1,29 @@
 # CHANGELOG
 
 
+## v0.11.0 (2026-11-28)
+
+### Bug Fixes
+
+- **windows_terminal**: Read settings nested near the jsoncpp limit on 3.11
+  ([`ddb6e0d`](https://github.com/Hexastrike/PyrsistenceSniper/commit/ddb6e0d9beec7e5ac85db29afcaafe2009c37b47))
+
+### Features
+
+- Add linux persistence scanning and split the code by system
+  ([`15f8083`](https://github.com/Hexastrike/PyrsistenceSniper/commit/15f80834b1c42edb1778609226723e3d388f3b18))
+
+### Refactoring
+
+- Rework every module for readability and exactness
+  ([`40d71d4`](https://github.com/Hexastrike/PyrsistenceSniper/commit/40d71d4dbbb0e0f99d29f5e7c3b27c0dac5f10f0))
+
+### Testing
+
+- **windows**: Expect the other case found on a case-insensitive host
+  ([`307fdf6`](https://github.com/Hexastrike/PyrsistenceSniper/commit/307fdf6fa56d82fb9711cbe0bf3c4818a4c6003c))
+
+
 ## v0.10.0 (2026-11-15)
 
 ### Bug Fixes
