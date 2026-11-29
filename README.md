@@ -16,7 +16,7 @@ We took PersistenceSniper, merged it with Python, and misspelled it on purpose. 
 Point it at a KAPE dump, a Velociraptor or UAC collection, or a mounted disk image and get offline persistence detection for Windows and Linux in seconds.<br>
 No live system access, no admin privileges, no PowerShell. Runs on Windows, Linux, and macOS.
 
-[Key Features](#-key-features) • [Installation](#-installation) • [Usage](#-usage) • [How It Works](#-how-it-works) • [Supported Checks](#%EF%B8%8F-supported-checks) • [Detection Profiles](#%EF%B8%8F-detection-profiles) • [Development](#%EF%B8%8F-development) • [Roadmap](#%EF%B8%8F-roadmap)
+[Key Features](#-key-features) • [Screenshots](#-screenshots) • [Installation](#-installation) • [Usage](#-usage) • [How It Works](#-how-it-works) • [Supported Checks](#%EF%B8%8F-supported-checks) • [Detection Profiles](#%EF%B8%8F-detection-profiles) • [Development](#%EF%B8%8F-development) • [Roadmap](#%EF%B8%8F-roadmap)
 
 </div>
 
@@ -32,6 +32,33 @@ No live system access, no admin privileges, no PowerShell. Runs on Windows, Linu
 - **Flexible output**: Console, CSV, HTML, and XLSX.
 - **Extensible plugin system**: A new persistence check is one file, usually declarative.
 - **Speed**: Native registry parsing via libregf. Windows scans complete in roughly 10 to 30 seconds on heavily used systems, Linux scans in a few seconds.
+
+## 📸 Screenshots
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Hexastrike/PyrsistenceSniper/main/assets/screenshots/windows-console.png" width="900" alt="Windows scan in the console"><br>
+  <sub><b>Windows console</b>: a full scan of a triage collection, findings grouped by technique.</sub>
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Hexastrike/PyrsistenceSniper/main/assets/screenshots/linux-console.png" width="900" alt="Linux scan of one check in the console"><br>
+  <sub><b>Linux console</b>: a single check with <code>--technique cron_system_table</code>, dated from a bodyfile.</sub>
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Hexastrike/PyrsistenceSniper/main/assets/screenshots/html-report.png" width="900" alt="HTML report"><br>
+  <sub><b>HTML report</b>: one self-contained file with search, column filters and sorting.</sub>
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Hexastrike/PyrsistenceSniper/main/assets/screenshots/xlsx-report.png" width="900" alt="Excel workbook"><br>
+  <sub><b>Excel workbook</b>: findings, sources and failed checks on their own sheets.</sub>
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Hexastrike/PyrsistenceSniper/main/assets/screenshots/csv-report.png" width="900" alt="CSV export"><br>
+  <sub><b>CSV</b>: one row per finding with every column, ready for stacking across hosts.</sub>
+</p>
 
 ## 📦 Installation
 
